@@ -392,7 +392,7 @@ npm run dev          # http://localhost:3000
 ## 13. Gateway (อ้างอิง)
 
 - Sketch: `firmware/Gateway_ESPNOW_Receiver/` · บอร์ด DOIT ESP32 DEVKIT V1
-- **MAC ของ Gateway:** `XX:XX:XX:XX:XX:XX` ← *(เจ้าของ Gateway จะเติมหลังอัปโหลด)*
+- **MAC ของ Gateway:** `28:56:2F:49:CD:E4` → ใน Node: `uint8_t GATEWAY_MAC[6] = {0x28, 0x56, 0x2F, 0x49, 0xCD, 0xE4};`
   - หาเอง: เปิด Serial Monitor 115200 ตอน Gateway บูต → บรรทัด `Gateway MAC = …`
   - ใส่ใน `GATEWAY_MAC` ของ Node1/Node2 เป็น `{0x.., 0x.., …}`
 - Serial ตอนบูต: `Gateway MAC = …` → `WiFi connected … channel=N` → `Gateway ready — ESP-NOW on channel N …`
