@@ -1,48 +1,444 @@
 # GoGo Water
 
-Smart drinking-water dispenser — Embedded System (CEDT, Chulalongkorn University) Final Project 2026 "Smart Devices".
+ถังน้ำดื่มอัจฉริยะ — วิชา Embedded System (CEDT, จุฬาฯ) Final Project 2026 "Smart Devices" · กลุ่ม 5 คน · ส่ง **8 ธ.ค. 2026**
 
-Sensor nodes (ESP32) measure water quality and send it over ESP-NOW to a gateway (ESP32-S3), which forwards it over HTTPS to a Next.js API on Vercel. Data is stored in Supabase and shown on a live dashboard.
+**Dashboard (live):** https://gogo-water.vercel.app
 
-**Live dashboard:** https://gogo-water.vercel.app
+---
+
+## สารบัญ
+1. [ภาพรวม](#1-ภาพรวม)
+2. [สถาปัตยกรรม + data flow](#2-สถาปัตยกรรม--data-flow)
+3. [บอร์ด / เซนเซอร์ / ขา](#3-บอร์ด--เซนเซอร์--ขา)
+4. [โครงสร้างโฟลเดอร์](#4-โครงสร้างโฟลเดอร์)
+5. [ตั้งค่า Arduino IDE + library](#5-ตั้งค่า-arduino-ide--library)
+6. [สร้าง secrets.h](#6-สร้าง-secretsh)
+7. [ทำงานร่วมกันใน Git](#7-ทำงานร่วมกันใน-git)
+8. [แบ่งงาน](#8-แบ่งงาน)
+9. [สัญญาร่วม (contract) — ห้ามแก้เองโดยไม่บอก Gateway](#9-สัญญาร่วม-contract--ห้ามแก้เองโดยไม่บอก-gateway)
+10. [เริ่มทำงาน: Node1](#10-เริ่มทำงาน-node1--คุณภาพน้ำ)
+11. [เริ่มทำงาน: Node2](#11-เริ่มทำงาน-node2--ฝา--แสง)
+12. [เริ่มทำงาน: Dashboard + LINE](#12-เริ่มทำงาน-dashboard--line)
+13. [Gateway (อ้างอิง)](#13-gateway-อ้างอิง)
+14. [Troubleshooting](#14-troubleshooting)
+15. [กติกาทีม](#15-กติกาทีม)
+16. [Security](#16-security)
+17. [อ้างอิง + การใช้ AI](#17-อ้างอิง--การใช้-ai)
+
+---
+
+## 1. ภาพรวม
+
+GoGo Water เป็น**ระบบคัดกรองน้ำดื่มเบื้องต้น** — ไม่ได้ตรวจเชื้อโรคหรือโลหะหนัก
+
+- ตรวจ**น้ำตัวอย่างใน "ห้องวัด" ที่แยกออกมา** — เซนเซอร์ไม่ได้แช่อยู่ในน้ำที่คนดื่ม
+- วัด TDS (สารละลายรวม), ความขุ่น, อุณหภูมิ + ดูว่าฝาถังเปิดนานไหม / โดนแสงแค่ไหน
+- ส่งค่าขึ้น cloud → **กฎตายตัว + Gemini** ตัดสินว่า `safe` / `warning` / `unsafe`
+- ก๊อก (servo ดึงเชือก) **เปิดให้เฉพาะเมื่อปลอดภัย** และปิดเองเมื่อยกแก้วออกหรือครบ 8 วินาที
+- ทุกค่าเก็บใน Supabase และแสดงบน dashboard แบบ realtime
+
+## 2. สถาปัตยกรรม + data flow
 
 ```
-Node1 (TDS) --ESP-NOW--> Gateway (ESP32-S3) --HTTPS--> Vercel API --> Supabase --> Dashboard
+ Node1 (ESP32-S3)                 Gateway (ESP32 DevKit V1)                  Cloud
+ TDS + ความขุ่น   ──ESP-NOW──┐     ┌─────────────────────────────┐
+                            ├──►  │ core 0: cloudTask            │ ─HTTPS + Bearer token─► Vercel (Next.js)
+ Node2 (ESP32-S3)            │     │   รับ ESP-NOW → /api/ingest   │                         ├─ POST /api/ingest → Supabase.readings
+ Hall (ฝา) + BH1750 ──ESP-NOW┘     │   ถาม /api/check              │ ◄── {status, reason} ── ├─ POST /api/check  → กฎ + Gemini → Supabase.checks
+                                  │ core 1: loop()               │                         └─ Dashboard (realtime จาก Supabase)
+                                  │   HC-SR04P → servo → ก๊อก     │
+                                  │   DS18B20 · OLED             │
+                                  └─────────────────────────────┘
 ```
 
-- `firmware/` — Arduino sketches (Arduino-ESP32 core 3.x)
-- `web/` — Next.js API + dashboard (deployed to Vercel automatically on every push to `main`)
+- **Node → Gateway:** ESP-NOW, ข้อความแบบ `NodeMsg v2` (40 byte) จาก [`firmware/common/node_msg.h`](firmware/common/node_msg.h)
+- **ESP-NOW ต้องอยู่ channel เดียวกับ hotspot 2.4 GHz** ที่ Gateway ต่ออยู่ → Node ต้อง scan หา SSID ของ hotspot แล้วใช้ channel นั้น
+- **Gateway → Cloud:** HTTPS (ตรวจ certificate ด้วย root CA) + `Authorization: Bearer <DEVICE_TOKEN>`
+- **`/api/check`** = กฎ (TDS > 1000 ppm → unsafe) + Gemini → ผลสุดท้าย = **อันที่แย่กว่า** (AI เข้มขึ้นได้ แต่ผ่อนกฎไม่ได้)
+- **ตรวจเมื่อ (trigger):** `boot` · `cup` (วางแก้ว) · `delta` (TDS เปลี่ยน > 50 ppm) · `periodic` (DEMO 5 นาที / จริง 6 ชม.) · `lid_closed` (Node2 ปิดฝา) · `dashboard` (ปุ่มบน dashboard — ภายหลัง)
+- Gateway เปิดก๊อกเมื่อ: ผล cloud ไม่ใช่ `unsafe` **และ** มี TDS สดจาก Node1 (≤ 60 วิ) ที่ ≤ 1000 ppm · cloud ล่ม → ใช้กฎในเครื่อง (ไม่มี TDS = ไม่เปิด)
 
-## Firmware setup
+## 3. บอร์ด / เซนเซอร์ / ขา
 
-1. Install the **Arduino-ESP32 core 3.x** (Boards Manager → "esp32" by Espressif).
-2. Create `secrets.h` in **each** sketch folder (it is git-ignored):
-   ```
-   cp firmware/secrets.example.h firmware/Gateway_ESPNOW_Receiver/secrets.h
-   cp firmware/secrets.example.h firmware/Node1_ESPNOW_Sender/secrets.h
-   ```
-   | Value | Gateway | Node1 |
+| บอร์ด | อุปกรณ์ | ขา | หมายเหตุ |
+|---|---|---|---|
+| **Node1** ESP32-S3 (N16R8) | TDS DFRobot SEN0244 | GPIO1 | ADC1 · median 30 ค่า |
+| | ความขุ่น TS-300B | GPIO2 | ADC1 · ส่งเป็น mV ที่ขา ADC (ดู §9.1) |
+| **Node2** ESP32-S3 | Hall KY-003 (ฝาเปิด/ปิด) | GPIO5 | ISR · `INPUT_PULLUP` · active LOW (เจอแม่เหล็ก = LOW) |
+| | BH1750 (แสง) | SDA 8 / SCL 9 | I²C address `0x23` |
+| **Gateway** ESP32 DevKit V1 | HC-SR04P (ตรวจแก้ว) | Trig 26 / Echo 27 | VCC **3V3** |
+| | DS18B20 (อุณหภูมิน้ำ) | GPIO4 | OneWire (ต้องมี pull-up 4.7 kΩ) |
+| | Servo MG90S (ดึงเชือกเปิดก๊อก) | GPIO13 | ปิด 30° / เปิด 180° · timeout 8 วิ |
+| | OLED SSD1306 128×64 | SDA 21 / SCL 22 | `0x3C` |
+| | LED บนบอร์ด | GPIO2 | ใช้เป็นไฟบอกว่าเห็นแก้ว (ดูข้อยกเว้นด้านล่าง) |
+
+**ขาที่ห้ามใช้**
+- **ESP32-S3:** 0, 3, 45, 46 (strapping) · 19, 20 (USB) · 35–37 (OPI PSRAM ของ N16R8) · อ่านค่า analog ใช้ **ADC1 เท่านั้น (GPIO1–10, ยกเว้น GPIO3)** เพราะ ADC2 ใช้ไม่ได้ตอนเปิด WiFi/ESP-NOW
+- **ESP32 DevKit V1:** 6–11 (ต่อกับ flash) · strapping 0, 2, 5, 12, 15
+  - ข้อยกเว้น: Gateway ใช้ GPIO2 เป็น output ของ LED บนบอร์ด (มีอยู่บนบอร์ดแล้ว) — ห้ามต่ออุปกรณ์ภายนอกเพิ่มที่ขานี้
+
+## 4. โครงสร้างโฟลเดอร์
+
+```
+firmware/
+  common/
+    node_msg.h                  ★ สัญญา NodeMsg v2 (ต้นฉบับ) — copy ไปไว้ในทุก sketch ที่ใช้
+  Gateway_ESPNOW_Receiver/      Gateway: ก๊อก + ESP-NOW + HTTPS  (เจ้าของ: Gateway)
+    Gateway_ESPNOW_Receiver.ino
+    node_msg.h                    copy ของ common/node_msg.h
+    ca_cert.h                     root CA สาธารณะ (ใช้ตรวจ HTTPS)
+  Node1_ESPNOW_Sender/          Node1 (เจ้าของ: Node1) — ตอนนี้ยังเป็นเวอร์ชันเก่า, รอเขียนใหม่เป็น v2
+  Node1_TDS_Test/               ทดสอบอ่าน TDS อย่างเดียว (เครื่องมือ)
+  Gateway_MAC/                  พิมพ์ MAC ของบอร์ด (เครื่องมือ)
+  secrets.example.h             แม่แบบ secrets.h (ดู §6)
+supabase/migrations/            SQL ของตาราง readings, checks (เจ้าของ: Gateway/backend)
+web/                            Next.js: API + dashboard → deploy อัตโนมัติขึ้น Vercel เมื่อ push เข้า main
+  app/api/ingest/route.ts         รับข้อมูลจาก Gateway → readings
+  app/api/check/route.ts          กฎ + Gemini → checks
+  lib/                            validate, auth, gemini, supabase client, ฟังก์ชันของ dashboard
+  hooks/useDashboardData.ts       ดึงข้อมูล + realtime ของ dashboard
+  components/dashboard/           การ์ด/กราฟของ dashboard
+docs/design/dashboard-mockup.dc.html   mockup ของ dashboard (อ้างอิงดีไซน์)
+```
+
+> โฟลเดอร์ของ **Node2** ยังไม่มี — ให้เจ้าของสร้างเป็น `firmware/Node2_Lid_Light/`
+
+## 5. ตั้งค่า Arduino IDE + library
+
+1. **Boards Manager** → ติดตั้ง **"esp32" by Espressif** เวอร์ชัน **3.3.x** (ทีมทดสอบกับ 3.3.12 — อย่าอัปเป็น 4.x กลางโปรเจกต์)
+2. ตั้งค่าบอร์ด (Tools):
+
+   | | ESP32-S3 (Node1, Node2) | ESP32 DevKit V1 (Gateway) |
    |---|---|---|
-   | `WIFI_SSID` — phone hotspot name (exact) | ✓ | ✓ |
-   | `WIFI_PASSWORD` | ✓ | |
-   | `API_URL` — already set to the Vercel URL | ✓ | |
-   | `DEVICE_TOKEN` — same value as on Vercel | ✓ | |
-3. The hotspot must be **2.4 GHz** (ESP32 has no 5 GHz; iPhone: turn on "Maximize Compatibility").
-4. Flash the **Gateway** (`Gateway_ESPNOW_Receiver`, board "ESP32S3 Dev Module"). Serial (115200) should show:
-   `WiFi connected … channel=N` and `Gateway MAC = …`
-5. Put that MAC in `GATEWAY_MAC` in `Node1_ESPNOW_Sender.ino`.
-6. Flash **Node1** (`Node1_ESPNOW_Sender`, board "DOIT ESP32 DEVKIT V1"). Serial should show:
-   `Hotspot channel = N` (same N as the Gateway) and `[TX] … OK`.
-7. The Gateway prints `[POST] … HTTP 200` and the dashboard updates live.
+   | Board | **ESP32S3 Dev Module** | **DOIT ESP32 DEVKIT V1** |
+   | Flash Size | 16MB (128Mb) | ค่าเริ่มต้น |
+   | PSRAM | **OPI PSRAM** | — |
+   | USB CDC On Boot | **Disabled** → เสียบสายที่ช่อง **COM** (ไม่ใช่ช่อง USB) | — |
+   | อัปโหลด | ปกติ | **กดปุ่ม BOOT ค้าง** ตอนขึ้น `Connecting....` |
+   | Serial Monitor | 115200 baud | 115200 baud |
 
-Why Node1 scans for the hotspot: ESP-NOW must use the same WiFi channel as the Gateway, and the Gateway's channel is set by the hotspot it joins.
+3. **Library Manager** — ติดตั้งตามบอร์ดที่ตัวเองทำ:
 
-## Security
+   | Library (ชื่อใน Library Manager) | ใช้ที่ |
+   |---|---|
+   | ESP32Servo | Gateway |
+   | OneWire, DallasTemperature | Gateway |
+   | Adafruit SSD1306, Adafruit GFX Library (+ Adafruit BusIO) | Gateway |
+   | BH1750 (by Christopher Laws) | Node2 |
+   | — (ใช้แค่ core: `WiFi.h`, `esp_now.h`) | Node1 |
 
-- Board → cloud is **HTTPS only**; the Gateway verifies the server certificate against pinned root CAs (`ca_cert.h`) — no `setInsecure()`.
-- The Gateway authenticates with `Authorization: Bearer <DEVICE_TOKEN>`; the API compares it in constant time and validates every field before inserting.
-- The Supabase secret key lives only on the server (Vercel env). The browser uses the publishable key, which is **read-only** through Row Level Security.
-- Secrets (`.env*`, `firmware/**/secrets.h`) are never committed; only `secrets.example.h` is.
-- Planned: HMAC + replay protection on ESP-NOW messages.
+## 6. สร้าง secrets.h
 
-AI tools used: Claude (Anthropic) assisted with design and code; see the final report for details.
+`secrets.h` เก็บรหัส Wi-Fi / token — **git-ignore แล้ว ห้าม commit เด็ดขาด** · แม่แบบคือ [`firmware/secrets.example.h`](firmware/secrets.example.h)
+
+```bash
+cp firmware/secrets.example.h firmware/Gateway_ESPNOW_Receiver/secrets.h
+cp firmware/secrets.example.h firmware/Node1_ESPNOW_Sender/secrets.h
+cp firmware/secrets.example.h firmware/Node2_Lid_Light/secrets.h      # หลังสร้างโฟลเดอร์ Node2
+```
+
+| ค่า | Gateway | Node1 | Node2 |
+|---|---|---|---|
+| `WIFI_SSID` — ชื่อ hotspot (ตรงทุกตัวอักษร) — Node ใช้หา channel | ✓ | ✓ | ✓ |
+| `WIFI_PASSWORD` | ✓ | | |
+| `API_URL` — ต้องลงท้ายด้วย `/api/ingest` (Gateway หา `/api/check` จากค่านี้) | ✓ | | |
+| `DEVICE_TOKEN` — ค่าเดียวกับบน Vercel (ขอจากเจ้าของ Gateway ทางแชทส่วนตัว) | ✓ | | |
+
+- Hotspot ต้องเป็น **2.4 GHz** (ESP32 ไม่รองรับ 5 GHz · iPhone เปิด "Maximize Compatibility")
+- Node1/Node2 **ไม่ต้องมี** password หรือ token — ใช้แค่ `WIFI_SSID` เพื่อหา channel
+
+## 7. ทำงานร่วมกันใน Git
+
+```bash
+# ครั้งแรก — email ต้องตรงกับบัญชี GitHub ของตัวเอง ไม่งั้น commit ไม่นับเป็นของคุณ
+git config --global user.name  "ชื่อ GitHub ของคุณ"
+git config --global user.email "อีเมลที่ผูกกับ GitHub"
+git clone https://github.com/LittleKidz/gogo-water.git
+
+# ทุกครั้งก่อนเริ่มงาน
+git pull
+
+# หลังทำงาน
+git status                       # เช็คว่าไม่มี secrets.h / .env* โผล่มา
+git add <ไฟล์ในโฟลเดอร์ของตัวเอง>
+git commit -m "feat(node2): ..."
+git pull --rebase && git push
+```
+
+- **โจทย์บังคับให้มี commit จากทุกคน** → push งานของตัวเองด้วยบัญชีตัวเอง
+- **แก้เฉพาะโฟลเดอร์ของตัวเอง** (ดู §8) · ต้องแก้ของคนอื่นหรือสัญญาร่วม (§9) → บอกเจ้าของก่อน
+- **ห้าม commit secret:** `secrets.h`, `.env.local`, token, รหัส Wi-Fi · ถ้าเผลอ commit → บอกทีมทันที (ต้องเปลี่ยน key)
+- `main` deploy ขึ้น production อัตโนมัติ → push เฉพาะโค้ดที่ build ผ่านแล้ว
+
+## 8. แบ่งงาน
+
+| บทบาท | รับผิดชอบ | โฟลเดอร์ |
+|---|---|---|
+| **Gateway + Backend** | Gateway firmware · `/api/ingest`, `/api/check` · Supabase migration · Vercel env | `firmware/Gateway_ESPNOW_Receiver/`, `firmware/common/`, `web/app/api/`, `web/lib/` (ยกเว้นส่วน dashboard), `supabase/` |
+| **Node1** | อ่าน TDS + ความขุ่น → ส่ง NodeMsg v2 | `firmware/Node1_ESPNOW_Sender/` |
+| **Node2** | Hall (ฝา) + BH1750 → ส่ง NodeMsg v2 | `firmware/Node2_Lid_Light/` |
+| **Dashboard / UI** | หน้า dashboard | `web/components/dashboard/`, `web/hooks/`, `web/lib/dashboard.ts`, `web/app/page.tsx` |
+| **LINE** | แจ้งเตือนผ่าน LINE Messaging API | `web/lib/line.ts` (ใหม่) — ต่อเข้า `/api/check` ร่วมกับ Backend |
+
+---
+
+## 9. สัญญาร่วม (contract) — ห้ามแก้เองโดยไม่บอก Gateway
+
+> สิ่งในหัวข้อนี้ทุกบอร์ดและ cloud ใช้ร่วมกัน ถ้าเปลี่ยนฝั่งเดียว ระบบจะพังเงียบ ๆ (Gateway ทิ้งข้อความ / API ตอบ 400)
+
+### 9.1 NodeMsg v2 (ESP-NOW) — `firmware/common/node_msg.h`
+
+`packed`, **40 byte คงที่**, little-endian (ESP32)
+
+| offset | field | type | byte | ความหมาย | "ไม่มีข้อมูล" |
+|---|---|---|---|---|---|
+| 0 | `version` | uint8 | 1 | ต้องเป็น `2` (`NODE_MSG_VERSION`) | — |
+| 1 | `node_id` | uint8 | 1 | `1` = Node1, `2` = Node2 | — |
+| 2 | `type` | uint8 | 1 | `1` = `MSG_READING` (ค่าตามรอบ), `2` = `MSG_LID_EVENT` (ฝาเปิด/ปิด ส่งทันที) | — |
+| 3 | `flags` | uint8 | 1 | bit0 `FLAG_LID_OPEN` = ฝาเปิดอยู่ (Node2) | 0 |
+| 4 | `boot_id` | uint32 | 4 | `esp_random()` ครั้งเดียวตอนบูต — แยกรอบ reboot | — |
+| 8 | `seq` | uint32 | 4 | +1 ทุกข้อความ, เริ่ม 0 ใหม่ทุกบูต (ใช้คิด packet delivery) | — |
+| 12 | `ts_ms` | uint32 | 4 | `millis()` ของ node ตอนวัด | — |
+| 16 | `tds_mv` | uint16 | 2 | แรงดันที่ขา ADC ของ TDS (mV) | `NO_MV` = `0xFFFF` |
+| 18 | `turb_mv` | uint16 | 2 | **ความขุ่นแบบสัมพัทธ์ = แรงดันที่ขา ADC ของ ESP32 (mV) เสมอ** — ไม่ว่าเลี้ยงเซนเซอร์ 3V3 หรือ 5V + วงจรแบ่งแรงดัน · ห้ามคูณกลับเป็นแรงดันของเซนเซอร์ | `NO_MV` |
+| 20 | `tds_ppm` | float | 4 | TDS หลังแปลงค่า (ppm) | `NAN` |
+| 24 | `lux` | float | 4 | ความสว่างจาก BH1750 (lux) | `NAN` |
+| 28 | `lid_open_s` | uint32 | 4 | `MSG_LID_EVENT` ตอน**ปิด**ฝา = ฝาเปิดไปนานกี่วินาที · กรณีอื่น = 0 | 0 |
+| 32 | `hmac[8]` | uint8×8 | 8 | จองไว้สำหรับ HMAC (งาน security ภายหลัง) — ตอนนี้ใส่ 0 | 0 |
+
+- สร้างข้อความด้วย **`nodeMsgInit(&m, nodeId, type, bootId, seq, millis())`** เสมอ → field ที่ไม่ได้ตั้ง = "ไม่มีข้อมูล" อัตโนมัติ แล้วค่อยใส่เฉพาะค่าที่ node ตัวเองมี
+- Gateway **ทิ้ง**ข้อความทันทีถ้า: ขนาดไม่ใช่ 40 byte · `version ≠ 2` · `type` ไม่ใช่ 1/2 · `node_id` ไม่อยู่ใน 1–32 (นับใน `[STATS] rejected=`)
+- ห้ามแก้ `node_msg.h` ใน sketch ตัวเอง — ถ้าต้องเปลี่ยน ให้ Gateway แก้ที่ `common/` แล้ว bump `NODE_MSG_VERSION` และทุกคน copy ใหม่
+
+### 9.2 Gateway → `POST /api/ingest`
+
+Header: `Authorization: Bearer <DEVICE_TOKEN>` · `Content-Type: application/json` · body ≤ 32 KB
+Body: object เดียว หรือ **array ≤ 100 รายการ** (Gateway ส่งเป็น array ทีละ ≤ 10)
+
+```json
+[{ "node_id": 1, "type": "reading", "boot_id": 3735928559, "seq": 12, "node_ts": 123456,
+   "tds_mv": 350, "tds_ppm": 150.2, "turb_mv": 1200, "lux": null,
+   "lid_open": null, "lid_open_s": null, "temp_c": 27.5, "rssi": -40 }]
+```
+
+| field | ต้องมี | ช่วงที่รับ | ที่มา |
+|---|---|---|---|
+| `node_id` | ✓ | int 1–32 | NodeMsg |
+| `seq` | ✓ | int ≥ 0 | NodeMsg |
+| `node_ts` | ✓ | int ≥ 0 | NodeMsg `ts_ms` |
+| `type` | | `"reading"` \| `"lid_event"` | NodeMsg `type` |
+| `boot_id` | | uint32 | NodeMsg |
+| `tds_mv` | | int 0–3300 หรือ null | NodeMsg (`NO_MV` → null) |
+| `tds_ppm` | | 0–5000 หรือ null | NodeMsg (`NAN` → null) |
+| `turb_mv` | | int 0–5000 หรือ null | NodeMsg (`NO_MV` → null) |
+| `lux` | | 0–200000 หรือ null | NodeMsg |
+| `lid_open` | | boolean หรือ null | Node2 = `flags & FLAG_LID_OPEN` · node อื่น = null |
+| `lid_open_s` | | int ≥ 0 หรือ null | เฉพาะ `lid_event` ตอนปิดฝา |
+| `temp_c` | | −10–100 หรือ null | DS18B20 ของ **Gateway** ตอนรับข้อความ |
+| `rssi` | | int −127–0 | ความแรงสัญญาณ ESP-NOW ที่ Gateway |
+
+ตอบ: `200 {"ok":true,"inserted":n}` · `401` token ผิด/ไม่มี · `400` ข้อมูลผิด (มีข้อความบอก field) · `413` ใหญ่เกิน · `415` ไม่ใช่ JSON · field ที่ไม่รู้จัก = 400
+
+### 9.3 Gateway → `POST /api/check`
+
+Header เหมือน `/api/ingest` · ทุกค่าตัวเลขเป็น `null` ได้ (= ไม่มีข้อมูล)
+
+```json
+{ "node_id": 1, "tds_ppm": 150.2, "turbidity": 1200, "temp_c": 27.5, "d_tds": 3.1, "d_turb": null,
+  "water_age_h": null, "lid_open_s": null, "light_lux_h": null, "trigger": "cup" }
+```
+
+| field | ช่วง | ความหมาย |
+|---|---|---|
+| `node_id` | 1–32 (ต้องมี) | node ของน้ำ (1) |
+| `tds_ppm` | 0–5000 | TDS ล่าสุด (null ถ้าเก่ากว่า 60 วิ) |
+| `turbidity` | 0–5000 | ความขุ่นสัมพัทธ์ = `turb_mv` |
+| `temp_c` | −10–100 | อุณหภูมิน้ำ |
+| `d_tds`, `d_turb` | ±5000 | เปลี่ยนไปเท่าไรจากการตรวจครั้งก่อน |
+| `water_age_h` | 0–8760 | ชั่วโมงตั้งแต่เติมน้ำ (ยังไม่ใช้) |
+| `lid_open_s` | 0–604800 | ฝาเปิดไปกี่วินาที (trigger `lid_closed`) |
+| `light_lux_h` | 0–10⁷ | แสงสะสม lux·ชม. (ยังไม่ใช้) |
+| `trigger` | ต้องมี | `boot` \| `cup` \| `delta` \| `periodic` \| `lid_closed` \| `dashboard` |
+
+ตอบ `200`:
+```json
+{ "status": "safe", "reason": "ข้อความภาษาไทยสั้น ๆ", "source": "ai", "check_id": 42 }
+```
+- `status`: `safe` \| `warning` \| `unsafe` — **Gateway: `unsafe` → ไม่เปิดน้ำ · `safe`/`warning` → เปิดได้** (warning ขึ้นเตือนบน OLED)
+- `source`: `ai` (Gemini ตอบ) \| `rule_only` (AI ล่ม/ช้าเกิน 5 วิ → ใช้กฎอย่างเดียว, `reason` ขึ้นต้น `AI offline:`)
+- กฎ: `tds_ppm > 1000` → unsafe · `tds_ppm` เป็น null → warning · อื่น ๆ → safe · ผลสุดท้าย = แย่กว่าระหว่าง AI กับกฎ
+- error: `401` / `400` / `413` / `415` เหมือน ingest · `500` = บันทึกไม่สำเร็จ (Gateway ใช้กฎในเครื่องแทน)
+
+### 9.4 ตารางใน Supabase (สำหรับ Dashboard)
+
+ทั้งสองตาราง: เบราว์เซอร์**อ่านได้อย่างเดียว** (RLS + publishable key) · เขียนได้เฉพาะ API ฝั่ง server · อยู่ใน **realtime publication** (subscribe event `INSERT` ได้)
+
+**`readings`** — 1 แถว = 1 ข้อความจาก node
+
+| คอลัมน์ | type | ความหมาย |
+|---|---|---|
+| `id` | bigint | primary key |
+| `received_at` | timestamptz | เวลาที่ server บันทึก (**ใช้เวลานี้บนกราฟ**) |
+| `node_id` | smallint | 1 = Node1, 2 = Node2 |
+| `type` | text | `reading` \| `lid_event` (แถวเก่าก่อน v2 = null) |
+| `boot_id` | bigint | รอบบูตของ node |
+| `seq` | bigint | ลำดับข้อความ (เริ่มใหม่ทุกบูต) |
+| `node_ts` | bigint | `millis()` ของ node — **ไม่ใช่เวลาจริง** |
+| `tds_mv` | integer | mV ที่ขา ADC ของ TDS |
+| `tds_ppm` | real | TDS (ppm) |
+| `turb_mv` | integer | ความขุ่นสัมพัทธ์ (mV ที่ขา ADC) |
+| `lux` | real | ความสว่าง (Node2) |
+| `lid_open` | boolean | ฝาเปิดอยู่ไหม (Node2) |
+| `lid_open_s` | bigint | ฝาเปิดไปกี่วินาที (Node2, ตอนปิดฝา) |
+| `temp_c` | real | อุณหภูมิน้ำจาก DS18B20 ของ Gateway |
+| `rssi` | smallint | ความแรงสัญญาณ ESP-NOW (dBm) |
+
+**`checks`** — 1 แถว = 1 ครั้งที่ `/api/check` ตัดสิน
+
+| คอลัมน์ | type | ความหมาย |
+|---|---|---|
+| `id` | bigint | primary key (= `check_id`) |
+| `created_at` | timestamptz | เวลาที่ตรวจ |
+| `node_id` | smallint | node ของน้ำ |
+| `tds_ppm`, `turbidity`, `temp_c`, `d_tds`, `d_turb`, `water_age_h`, `lid_open_s`, `light_lux_h` | real | ค่าที่ส่งมาตรวจ (null = ไม่มี) |
+| `trigger` | text | เหตุที่ตรวจ (ดู §9.3) |
+| `status` | text | ผลสุดท้าย `safe` \| `warning` \| `unsafe` |
+| `reason` | text | เหตุผลภาษาไทย |
+| `source` | text | `ai` \| `rule_only` |
+| `ai_status` | text | ผลของ Gemini (null ถ้า AI ล่ม) |
+| `rule_status` | text | ผลของกฎ |
+| `ai_latency_ms` | integer | Gemini ใช้เวลากี่ ms |
+
+RPC: `readings_bucketed(p_node_id, p_from, p_bucket_s)` → ค่าเฉลี่ย TDS ตามช่วงเวลา (ใช้ทำกราฟ, ย้อนหลังได้ ≤ 8 วัน)
+
+---
+
+## 10. เริ่มทำงาน: Node1 — คุณภาพน้ำ
+
+- **โฟลเดอร์:** `firmware/Node1_ESPNOW_Sender/` (โค้ดในนั้นตอนนี้เป็นเวอร์ชันเก่าบน DevKit + ข้อความ 15 byte → **เขียนใหม่เป็น S3 + NodeMsg v2**)
+- **บอร์ด:** ESP32-S3 N16R8 · TDS SEN0244 → **GPIO1** · TS-300B → **GPIO2** · ทั้งคู่ ADC1
+  - ถ้าเลี้ยงเซนเซอร์ 5V ต้องใช้วงจรแบ่งแรงดันให้ขา ADC ไม่เกิน 3.3V
+- **ต้องส่ง:** `MSG_READING` ทุก **2 วินาที**
+  - `node_id = 1` · `tds_mv` · `tds_ppm` · `turb_mv` (mV ที่ขา ADC)
+  - อ่านแต่ละค่าด้วย `analogReadMilliVolts()` 30 ครั้ง แล้วใช้ **median**
+  - แปลง TDS ตามสูตรของ DFRobot (ชดเชยอุณหภูมิที่ 25 °C เพราะ Node1 ไม่มีเซนเซอร์อุณหภูมิ)
+  - `boot_id = esp_random()` ครั้งเดียวใน `setup()` · `seq` +1 ทุกข้อความ
+- **channel:** scan หา `WIFI_SSID` → ใช้ channel ของ hotspot (ดูโค้ดเก่าใน sketch เป็นตัวอย่าง) · ถ้าส่งไม่ผ่านติดกันหลายครั้งให้ scan ใหม่
+- **ปลายทาง:** `GATEWAY_MAC` = MAC ของ Gateway (ดู §13)
+- **ทดสอบเอง (ไม่มี Gateway ก็ได้):**
+  - Serial ควรเห็น `sizeof(NodeMsg)=40`, ค่า mV / ppm ทุก 2 วิ, `Hotspot channel = N`
+  - ไม่มี Gateway → สถานะการส่งของ ESP-NOW จะเป็น FAIL (ไม่มีคนตอบรับ) — ปกติ ให้ดูค่าที่อ่านได้ก่อน
+  - จุ่มน้ำเปล่า vs น้ำเกลือ → ppm ต้องต่างกันชัด · น้ำใส vs น้ำขุ่น → `turb_mv` เปลี่ยน
+- **เสร็จเมื่อ:** Serial ของ Gateway ขึ้น `[RX] node=1 type=1 … TDS=… turb=…` และ `[POST] … HTTP 200` · บน dashboard มีค่า TDS เข้าทุก ~2 วิ · `[STATS] rejected=0`
+
+## 11. เริ่มทำงาน: Node2 — ฝา + แสง
+
+- **โฟลเดอร์:** `firmware/Node2_Lid_Light/` (สร้างใหม่ + copy `common/node_msg.h` และ `secrets.h`)
+- **บอร์ด:** ESP32-S3 · Hall KY-003 → **GPIO5** (`INPUT_PULLUP`, active LOW, ใช้ interrupt) · BH1750 → **SDA 8 / SCL 9**, `0x23`
+- **ต้องส่ง:**
+  - `MSG_LID_EVENT` **ทันที**ที่ฝาเปลี่ยนสถานะ (debounce ~50 ms)
+    - เปิด: `flags |= FLAG_LID_OPEN`
+    - ปิด: `flags` ไม่มี bit นี้ + `lid_open_s` = เปิดไปกี่วินาที → Gateway จะสั่งตรวจน้ำ (trigger `lid_closed`)
+  - `MSG_READING` ทุก **5 วินาที**: `lux` + สถานะฝาใน `flags`
+  - `node_id = 2` · TDS/ความขุ่นปล่อยเป็นค่า "ไม่มีข้อมูล" (`nodeMsgInit` ทำให้แล้ว)
+- **Hall:** ใน ISR แค่ตั้ง flag (`volatile bool`) แล้วไปอ่าน/ส่งใน `loop()` — **ห้าม** `Serial.print` หรือ `esp_now_send` ใน ISR
+  - ต้องเช็คกับของจริงว่า "เจอแม่เหล็ก (LOW)" = ฝาปิดหรือฝาเปิด ตามตำแหน่งที่ติดแม่เหล็ก
+- **channel / MAC:** เหมือน Node1 (scan `WIFI_SSID`, `GATEWAY_MAC`)
+- **ทดสอบเอง:** Serial ขึ้น `lux=…` ทุก 5 วิ (เอามือบัง → ค่าลด) · เอาแม่เหล็กเข้า-ออก → ขึ้น `LID OPEN` / `LID CLOSED open_s=…` ครั้งเดียวต่อการเปลี่ยน (ไม่เด้งหลายครั้ง)
+- **เสร็จเมื่อ:** Gateway ขึ้น `[RX] node=2 type=2 … lid=0/…s` แล้วตามด้วย `[CHECK] trigger=lid_closed … HTTP 200` · ในตาราง `readings` มีแถว `node_id=2` ที่มี `lux` / `lid_open`
+
+## 12. เริ่มทำงาน: Dashboard + LINE
+
+### รันในเครื่อง
+```bash
+cd web
+npm install
+cp .env.example .env.local
+npm run dev          # http://localhost:3000
+```
+- ใน `.env.local` **ใส่แค่ 2 ค่า**: `NEXT_PUBLIC_SUPABASE_URL` และ `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`
+  - ขอค่าจากเจ้าของ Backend **ทางแชทส่วนตัว** · **ห้ามขอ/ใช้ secret key** — dashboard ไม่ต้องใช้
+  - ค่าอื่นใน `.env.example` เว้นว่างไว้ได้ (ใช้เฉพาะ API ฝั่ง server)
+- ก่อน push: `npm run lint` และ `npm run build` ต้องผ่าน (push เข้า `main` = ขึ้น production)
+
+### ข้อมูลที่ dashboard ใช้
+- อ่าน `readings` + `checks` ด้วย publishable key · subscribe realtime `INSERT` ของทั้งสองตาราง
+- ตอนนี้ (`hooks/useDashboardData.ts`): โหลด `readings` ล่าสุด 300 แถว + subscribe `readings` · กราฟ TDS ใช้ RPC `readings_bucketed` (กรอง node 1 แล้ว)
+
+### ต้องกรอง `node_id` ที่ไหน
+| การ์ด/กราฟ | ใช้ข้อมูล | กรอง |
+|---|---|---|
+| TDS card, sparkline, กราฟ TDS | `readings.tds_ppm` | `node_id = 1` และ `tds_ppm` ไม่ null (กรองอยู่แล้ว) |
+| Turbidity card | `readings.turb_mv` | `node_id = 1` และ `turb_mv` ไม่ null |
+| Water temp card | `readings.temp_c` | ทุก node (Gateway ใส่ให้) และ `temp_c` ไม่ null |
+| ฝา + แสง | `readings.lid_open`, `lux`, `lid_open_s` | `node_id = 2` |
+| Water status | `checks` แถวล่าสุด: `status`, `reason`, `source` (`ai` → "AI", `rule_only` → "ตามเกณฑ์") | — |
+| Device panel: Node1 / Node2 online | `received_at` ล่าสุดของ node นั้น (< 30 วิ = online) | แยกตาม `node_id` |
+| Device panel: Gateway online | แถวล่าสุดของทุก node | — |
+
+**ต้องแก้ (รู้แล้วว่ายังไม่รองรับ):**
+1. การโหลด 300 แถวล่าสุดรวมทุก node → พอ Node2 ส่งบ่อย แถวของ Node1 จะเหลือน้อย → ดึงแยกตาม node (`.eq("node_id", 1)`)
+2. PDR (`packetDelivery`) คิดจาก `seq` อย่างเดียว → ต้องแยกตาม `boot_id` (seq เริ่มใหม่ทุกบูต)
+3. การ์ด Turbidity / Water temp / ฝา+แสง / Water status ยังเป็น "รอเชื่อม" → ต่อกับคอลัมน์ใหม่ได้แล้ว
+- ดีไซน์อ้างอิง: `docs/design/dashboard-mockup.dc.html` (โทนกรมท่า + ฟ้า, ฟอนต์ IBM Plex Sans Thai / Space Grotesk)
+
+### LINE
+- ใช้ **LINE Messaging API** (push message) — LINE Notify ปิดบริการไปแล้ว
+- ส่งเมื่อ: `/api/check` ได้ผล **`unsafe`** (แนะนำส่งเฉพาะตอนเปลี่ยนจากไม่ unsafe → unsafe กันสแปม) พร้อม `reason`, ค่า TDS, เวลา
+- **token เก็บใน Vercel env เท่านั้น** (เช่น `LINE_CHANNEL_ACCESS_TOKEN`, `LINE_TO`) — ห้ามใส่ในโค้ด/README/แชทกลุ่ม · ขอให้เจ้าของ Backend เพิ่มใน Vercel
+- เขียนเป็นฟังก์ชันใน `web/lib/line.ts` (เช่น `notifyUnsafe(...)`) → Backend จะเรียกจาก `/api/check` · ต้องไม่ทำให้ `/api/check` ช้า/ล่ม (timeout สั้น, error แล้วข้าม)
+- เสร็จเมื่อ: ส่ง `tds_ppm: 1500` ไป `/api/check` แล้ว LINE เด้งข้อความ 1 ครั้ง
+
+## 13. Gateway (อ้างอิง)
+
+- Sketch: `firmware/Gateway_ESPNOW_Receiver/` · บอร์ด DOIT ESP32 DEVKIT V1
+- **MAC ของ Gateway:** `XX:XX:XX:XX:XX:XX` ← *(เจ้าของ Gateway จะเติมหลังอัปโหลด)*
+  - หาเอง: เปิด Serial Monitor 115200 ตอน Gateway บูต → บรรทัด `Gateway MAC = …`
+  - ใส่ใน `GATEWAY_MAC` ของ Node1/Node2 เป็น `{0x.., 0x.., …}`
+- Serial ตอนบูต: `Gateway MAC = …` → `WiFi connected … channel=N` → `Gateway ready — ESP-NOW on channel N …`
+- บรรทัดที่ควรเห็นระหว่างทำงาน: `[RX] node=…` · `[POST] n message(s) -> HTTP 200` · `[CHECK] trigger=… -> HTTP 200 safe ai` · `[STATS] …` ทุก 30 วิ
+- ค่าปรับได้ในหัวไฟล์: `DEMO_MODE` (ตรวจทุก 5 นาที / 6 ชม.), `TEST_MODE` (คำสั่ง Serial: `tds <ppm>`, `check`, `cup`), `TDS_DELTA` 50, `CHECK_WAIT_MS` 6000
+- State ของก๊อก: `WAIT CUP` → เห็นแก้ว 3 ครั้ง → `CHECKING` (ถาม cloud ≤ 6 วิ) → `OPEN` (≤ 8 วิ) หรือ ไม่ปลอดภัย → `REMOVE CUP`
+
+## 14. Troubleshooting
+
+| อาการ | แก้ |
+|---|---|
+| อัปโหลดไม่ได้ `/dev/ttyUSB0` … `Input/output error` | ปิด Serial Monitor → **ถอดสายแดง (ไฟ) ของ servo** → ถอด-เสียบสาย USB ใหม่ → ลองอีกครั้ง · Linux: ถ้ามี `brltty` ให้ `sudo apt remove brltty` |
+| DevKit V1 ค้างที่ `Connecting....` | กดปุ่ม **BOOT** ค้างจนเริ่มเขียน |
+| S3 ไม่ขึ้นพอร์ต / Serial เงียบ | เสียบที่ช่อง **COM** · `USB CDC On Boot = Disabled` · Baud 115200 |
+| ESP-NOW ไม่เข้า Gateway | `GATEWAY_MAC` ผิด · channel ไม่ตรง (Node ต้องเห็น `Hotspot channel = N` เท่ากับ Gateway) · `WIFI_SSID` สะกดไม่ตรง · hotspot เป็น 5 GHz · ข้อความไม่ใช่ 40 byte/v2 (`[STATS] rejected` เพิ่ม) |
+| Gateway `[POST] … HTTP 401` | `DEVICE_TOKEN` ใน `secrets.h` ไม่ตรงกับบน Vercel |
+| Gateway `[POST] … HTTP 400` | field/ช่วงค่าผิดสัญญา — ดูข้อความ error ที่พิมพ์ตามมา |
+| `[POST] … HTTP -1` / TLS error | Wi-Fi หลุด / hotspot ไม่มีเน็ต / `ca_cert.h` ไม่ตรงกับ certificate ของ server |
+| ADC อ่านได้ไม่เป็น 0 ทั้งที่ไม่มีสัญญาณ (ADC floor) | ADC ของ ESP32 มีค่าพื้น (DevKit ของทีมต่อขาลง GND ยังอ่านได้ ~142 mV) — **S3 ต้องวัดเอง**: ต่อขา ADC ลง GND แล้วดูค่า ตั้งเป็นเกณฑ์ "ต่ำกว่านี้ = 0" · ใช้ `analogReadMilliVolts()` (มี calibration) |
+| ค่าแกว่ง | ใช้ median หลายค่า · สายสัญญาณสั้น · GND ร่วมกัน |
+
+## 15. กติกาทีม
+
+- ทุกคน**ต้องอธิบายโค้ดส่วนของตัวเองได้**ตอน Q&A (ใช้ AI ช่วยได้ แต่ต้องเข้าใจทุกบรรทัด)
+- ไม่แน่ใจเรื่องสัญญาร่วม (§9) → **ถามเจ้าของ Gateway/Backend ก่อน** อย่าเดา
+- เปลี่ยนขา/สายไฟ → อัปเดตตาราง §3 ใน PR/commit เดียวกัน
+
+## 16. Security
+
+- Board → cloud เป็น **HTTPS เท่านั้น** · Gateway ตรวจ certificate ของ server ด้วย root CA ใน `ca_cert.h` (ไม่ใช้ `setInsecure()`)
+- Gateway ยืนยันตัวด้วย `Authorization: Bearer <DEVICE_TOKEN>` · server เทียบแบบ constant-time และ validate ทุก field ก่อนบันทึก
+- Supabase secret key อยู่ฝั่ง server (Vercel env) เท่านั้น · เบราว์เซอร์ใช้ publishable key ซึ่ง**อ่านได้อย่างเดียว**ผ่าน Row Level Security
+- Gemini API key อยู่ใน Vercel env · ไม่ log key และไม่ส่ง error ของ Gemini กลับไปที่บอร์ด
+- ไม่ commit secret: `.env*`, `firmware/**/secrets.h` อยู่ใน `.gitignore` — commit ได้แค่ `secrets.example.h` / `.env.example`
+- แผนต่อไป: HMAC + กัน replay บนข้อความ ESP-NOW (ใช้ `boot_id`, `seq`, `hmac[8]` ที่จองไว้)
+
+## 17. อ้างอิง + การใช้ AI
+
+**Library / แพลตฟอร์ม**
+- [Arduino-ESP32 core](https://github.com/espressif/arduino-esp32) (Espressif) — WiFi, ESP-NOW, HTTPClient, WiFiClientSecure
+- [ESP32Servo](https://github.com/madhephaestus/ESP32Servo) · [OneWire](https://github.com/PaulStoffregen/OneWire) · [DallasTemperature](https://github.com/milesburton/Arduino-Temperature-Control-Library) · [Adafruit SSD1306](https://github.com/adafruit/Adafruit_SSD1306) / [GFX](https://github.com/adafruit/Adafruit-GFX-Library) · [BH1750](https://github.com/claws/BH1750)
+- [DFRobot Gravity TDS (SEN0244) wiki](https://wiki.dfrobot.com/Gravity__Analog_TDS_Sensor___Meter_For_Arduino_SKU__SEN0244) — สูตรแปลง TDS
+- [Next.js](https://nextjs.org) · [Supabase](https://supabase.com) (`@supabase/supabase-js`) · [Vercel](https://vercel.com)
+- [Gemini API](https://ai.google.dev/gemini-api/docs) (REST `generateContent`, structured output)
+- [LINE Messaging API](https://developers.line.biz/en/docs/messaging-api/)
+
+**การใช้ AI tool (ประกาศตามข้อกำหนดวิชา)**
+- **Claude / Claude Code (Anthropic)** — ช่วยออกแบบระบบ, เขียนและรีวิวโค้ด (firmware, API, dashboard), เอกสาร · ทุกคนตรวจและทำความเข้าใจโค้ดของตัวเองก่อน commit · รายละเอียดอยู่ในรายงาน
+- **Gemini (Google)** — เป็น**ส่วนหนึ่งของระบบ**: `/api/check` ใช้ Gemini ประเมินคุณภาพน้ำร่วมกับกฎตายตัว
