@@ -2,8 +2,6 @@ import type { IngestItem } from "./types";
 
 export const MAX_BATCH = 100;
 
-const ALLOWED_KEYS = new Set(["node_id", "seq", "node_ts", "tds_mv", "tds_ppm", "rssi"]);
-
 type Result = { ok: true; items: IngestItem[] } | { ok: false; error: string };
 
 function isInt(v: unknown, min: number, max: number): v is number {
@@ -13,6 +11,21 @@ function isInt(v: unknown, min: number, max: number): v is number {
 function isNum(v: unknown, min: number, max: number): v is number {
   return typeof v === "number" && Number.isFinite(v) && v >= min && v <= max;
 }
+
+// Optional nullable fields (NodeMsg v2). Missing or null = no value.
+// [check, error message]
+const OPTIONAL: Record<string, [(v: unknown) => boolean, string]> = {
+  tds_mv: [(v) => isInt(v, 0, 3300), "int 0–3300"],
+  tds_ppm: [(v) => isNum(v, 0, 5000), "number 0–5000"],
+  turb_mv: [(v) => isInt(v, 0, 5000), "int 0–5000"], // voltage at the ADC pin; headroom above 3300
+  lux: [(v) => isNum(v, 0, 200000), "number 0–200000"],
+  lid_open: [(v) => typeof v === "boolean", "boolean"],
+  lid_open_s: [(v) => isInt(v, 0, 4294967295), "int ≥ 0"],
+  temp_c: [(v) => isNum(v, -10, 100), "number -10–100"],
+};
+
+const ALLOWED_KEYS = new Set(["node_id", "seq", "node_ts", "type", "boot_id", "rssi", ...Object.keys(OPTIONAL)]);
+const TYPES = ["reading", "lid_event"];
 
 function validateItem(x: unknown, i: number): IngestItem | string {
   if (typeof x !== "object" || x === null || Array.isArray(x)) return `item ${i}: not an object`;
@@ -24,18 +37,22 @@ function validateItem(x: unknown, i: number): IngestItem | string {
   if (!isInt(o.node_id, 1, 32)) return `item ${i}: node_id must be int 1–32`;
   if (!isInt(o.seq, 0, Number.MAX_SAFE_INTEGER)) return `item ${i}: seq must be int ≥ 0`;
   if (!isInt(o.node_ts, 0, Number.MAX_SAFE_INTEGER)) return `item ${i}: node_ts must be int ≥ 0`;
-  if (!isInt(o.tds_mv, 0, 3300)) return `item ${i}: tds_mv must be int 0–3300`;
-  if (!isNum(o.tds_ppm, 0, 5000)) return `item ${i}: tds_ppm must be number 0–5000`;
+  if (o.type !== undefined && !TYPES.includes(o.type as string)) return `item ${i}: type must be reading|lid_event`;
+  if (o.boot_id !== undefined && !isInt(o.boot_id, 0, 4294967295)) return `item ${i}: boot_id must be uint32`;
   if (o.rssi !== undefined && !isInt(o.rssi, -127, 0)) return `item ${i}: rssi must be int -127–0`;
 
-  return {
-    node_id: o.node_id,
-    seq: o.seq,
-    node_ts: o.node_ts,
-    tds_mv: o.tds_mv,
-    tds_ppm: o.tds_ppm,
-    ...(o.rssi !== undefined ? { rssi: o.rssi as number } : {}),
-  };
+  const item: IngestItem = { node_id: o.node_id, seq: o.seq, node_ts: o.node_ts };
+  if (o.type !== undefined) item.type = o.type as IngestItem["type"];
+  if (o.boot_id !== undefined) item.boot_id = o.boot_id as number;
+  if (o.rssi !== undefined) item.rssi = o.rssi as number;
+
+  for (const [k, [ok, msg]] of Object.entries(OPTIONAL)) {
+    const v = o[k];
+    if (v === undefined || v === null) continue; // column stays null
+    if (!ok(v)) return `item ${i}: ${k} must be ${msg} or null`;
+    (item as Record<string, unknown>)[k] = v;
+  }
+  return item;
 }
 
 /** Accepts one object or an array of objects (store-and-forward batch). */

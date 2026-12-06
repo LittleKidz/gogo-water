@@ -1,6 +1,7 @@
 // Validation for POST /api/check (Gateway asks "is the water safe?").
 
-export const TRIGGERS = ["lid_closed", "periodic", "dashboard", "boot"] as const;
+// cup = cup placed under the tap · delta = TDS changed > TDS_DELTA since the last check
+export const TRIGGERS = ["lid_closed", "periodic", "dashboard", "boot", "cup", "delta"] as const;
 export type Trigger = (typeof TRIGGERS)[number];
 
 // Numeric inputs: every one may be null (sensor not connected / no value yet).
