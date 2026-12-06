@@ -10,3 +10,8 @@ node_modules/
 
 # OS / editor
 .DS_Store
+
+# Agent / local notes — keep out of the repo
+CLAUDE.md
+AGENTS.md
+web/README.md

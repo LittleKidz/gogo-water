@@ -1,0 +1,78 @@
+import "server-only";
+import type { CheckInput, Status } from "./checkValidate";
+import { STATUSES } from "./checkValidate";
+
+// Gemini via plain REST (no SDK). Docs:
+//   https://aistudio.google.com/api-reference/generate-content
+//   https://aistudio.google.com/docs/pricing  (gemini-3.5-flash-lite has a free tier)
+// Measured 2026-12-06: gemini-3.5-flash-lite ~1.8 s; gemini-3.8-flash did not answer within 30 s.
+const DEFAULT_MODEL = "gemini-3.5-flash-lite";
+const TIMEOUT_MS = 5000;
+export const MAX_REASON = 120;
+
+const SYSTEM_PROMPT = `คุณคือระบบคัดกรองคุณภาพน้ำดื่มเบื้องต้นของตู้กดน้ำ GoGo Water
+- เป็นการคัดกรองจากเซนเซอร์เท่านั้น ไม่ได้ตรวจเชื้อโรคหรือโลหะหนัก อย่าอ้างว่าน้ำปลอดเชื้อ
+- tds_ppm: ปริมาณสารละลาย (ppm), เกิน 1000 ถือว่าไม่ควรดื่ม
+- turbidity: ค่าความขุ่นแบบสัมพัทธ์ (ยังไม่สอบเทียบเป็น NTU) ให้ดูการเปลี่ยนแปลงมากกว่าค่าสัมบูรณ์
+- temp_c: อุณหภูมิน้ำ (°C)
+- d_tds, d_turb: การเปลี่ยนแปลงจากการตรวจครั้งก่อน ถ้าพุ่งขึ้นผิดปกติให้ระวัง
+- water_age_h: ชั่วโมงตั้งแต่เติมน้ำ, lid_open_s: วินาทีที่ฝาถังเปิด, light_lux_h: แสงสะสม (lux·ชั่วโมง) — น้ำเก่า ฝาเปิดนาน หรือโดนแสงมาก เสี่ยงตะไคร่/ปนเปื้อน
+- ค่า null แปลว่าไม่มีข้อมูล (เซนเซอร์ยังไม่ต่อ) ห้ามเดาค่า
+ตอบ status เป็น safe, warning หรือ unsafe และ reason เป็นภาษาไทยสั้น ๆ ไม่เกิน ${MAX_REASON} ตัวอักษร`;
+
+const RESPONSE_SCHEMA = {
+  type: "object",
+  properties: {
+    status: { type: "string", enum: STATUSES },
+    reason: { type: "string", description: `ภาษาไทย ไม่เกิน ${MAX_REASON} ตัวอักษร` },
+  },
+  required: ["status", "reason"],
+};
+
+export type AiResult = { ok: true; status: Status; reason: string } | { ok: false; why: string };
+
+/**
+ * Ask Gemini. Never throws. On any failure returns { ok:false, why } where `why` is a short
+ * category safe to log (no key, no response body).
+ */
+export async function askGemini(input: CheckInput): Promise<AiResult> {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) return { ok: false, why: "no key" };
+  const model = process.env.GEMINI_MODEL || DEFAULT_MODEL;
+  if (!/^[a-z0-9.\-]+$/i.test(model)) return { ok: false, why: "bad model name" };
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key }, // key in header, never in URL
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        contents: [{ role: "user", parts: [{ text: JSON.stringify(input) }] }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseJsonSchema: RESPONSE_SCHEMA,
+          temperature: 0,
+        },
+      }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      cache: "no-store",
+    });
+  } catch (e) {
+    return { ok: false, why: e instanceof Error && e.name === "TimeoutError" ? "timeout" : "network" };
+  }
+  if (!res.ok) return { ok: false, why: `http ${res.status}` };
+
+  try {
+    const data = await res.json();
+    const text: unknown = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (typeof text !== "string") return { ok: false, why: "no text" };
+    const out = JSON.parse(text);
+    if (!STATUSES.includes(out?.status)) return { ok: false, why: "bad status" };
+    if (typeof out.reason !== "string" || out.reason.trim() === "") return { ok: false, why: "bad reason" };
+    return { ok: true, status: out.status, reason: [...out.reason.trim()].slice(0, MAX_REASON).join("") };
+  } catch (e) {
+    return { ok: false, why: e instanceof Error && e.name === "TimeoutError" ? "timeout" : "bad json" };
+  }
+}
