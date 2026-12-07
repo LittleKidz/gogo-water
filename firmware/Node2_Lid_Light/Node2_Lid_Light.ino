@@ -37,7 +37,7 @@
 // ---------------- settings ----------------
 #define NODE_ID             2
 #define READ_EVERY_MS       5000   // MSG_READING period (README §11)
-#define DEBOUNCE_MS         50     // pin must stay the same this long before we accept a lid change
+#define DEBOUNCE_MS         300    // pin must stay the same this long before we accept a lid change
 #define RESCAN_AFTER_FAILS  5
 // 1 = magnet near the sensor (pin LOW) means the lid is CLOSED (magnet on the lid, sensor on the neck).
 // If the test shows the opposite, change to 0.
