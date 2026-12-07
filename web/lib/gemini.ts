@@ -1,6 +1,6 @@
 import "server-only";
 import type { CheckInput, Status } from "./checkValidate";
-import { STATUSES } from "./checkValidate";
+import { STATUSES, TDS_LIMIT_PPM } from "./checkValidate";
 
 // Gemini via plain REST (no SDK). Docs:
 //   https://aistudio.google.com/api-reference/generate-content
@@ -25,7 +25,7 @@ const RISE_STEPS = 3;
 
 const systemPrompt = (lidWarnS: number) => `คุณคือระบบคัดกรองคุณภาพน้ำดื่มเบื้องต้นของตู้กดน้ำ GoGo Water
 - เป็นการคัดกรองจากเซนเซอร์เท่านั้น ไม่ได้ตรวจเชื้อโรคหรือโลหะหนัก อย่าอ้างว่าน้ำปลอดเชื้อ
-- tds_ppm: ปริมาณสารละลาย (ppm), เกิน 1000 ถือว่าไม่ควรดื่ม
+- tds_ppm: ปริมาณสารละลาย (ppm), เกิน ${TDS_LIMIT_PPM} ถือว่าไม่ควรดื่ม (ประกาศ สธ. ฉบับที่ 61 + มอก.257-2549: ไม่เกิน 500 มก./ล.)
 - turbidity: แรงดัน (mV) ดิบจากเซนเซอร์ความขุ่นที่ยังไม่สอบเทียบ ไม่รู้ว่าค่ามากแปลว่าใสหรือขุ่น
   ห้ามตัดสินจากค่า turbidity ตัวเดียว และห้ามใช้ค่านี้เป็นเหตุผลว่าน้ำขุ่นหรือไม่ปลอดภัย
 - temp_c: อุณหภูมิน้ำ (°C)
@@ -45,7 +45,7 @@ const systemPrompt = (lidWarnS: number) => `คุณคือระบบคั
 - ประวัติ: ผลตรวจตัวอย่างก่อนหน้าของ node เดียวกัน (เก่า→ใหม่) และ baseline_tds = median ของ tds_ppm ในประวัติ (คำนวณให้แล้ว)
   · tds_ppm ปัจจุบันต่างจาก baseline_tds เกิน ${JUMP_PCT}% และเกิน ${JUMP_PPM} ppm = กระโดดผิดปกติ → warning
   · tds_ppm ขึ้นต่อเนื่อง (ค่าในประวัติล่าสุดรวมค่าปัจจุบัน เพิ่มขึ้นติดกันอย่างน้อย ${RISE_STEPS} ครั้ง) → warning
-  · แนวโน้มทำให้เป็นได้แค่ warning ห้ามตอบ unsafe เพราะแนวโน้ม (unsafe มาจาก tds_ppm เกิน 1000 เท่านั้น)
+  · แนวโน้มทำให้เป็นได้แค่ warning ห้ามตอบ unsafe เพราะแนวโน้ม (unsafe มาจาก tds_ppm เกิน ${TDS_LIMIT_PPM} เท่านั้น)
   · ประวัติว่าง = ประเมินจากค่าปัจจุบันตามปกติ
   · ถ้าเตือนเพราะแนวโน้ม reason ต้องอ้างตัวเลข ทั้งค่าปัจจุบันและ baseline เช่น "TDS 450 ppm สูงกว่าค่าปกติ (median 125 ppm)"
 ตอบ status เป็น safe, warning หรือ unsafe และ reason เป็นภาษาไทยสั้น ๆ ไม่เกิน ${MAX_REASON} ตัวอักษร`;

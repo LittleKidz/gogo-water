@@ -61,7 +61,8 @@ export type Status = "safe" | "warning" | "unsafe";
 export const STATUSES: readonly Status[] = ["safe", "warning", "unsafe"];
 const RANK: Record<Status, number> = { safe: 0, warning: 1, unsafe: 2 };
 
-export const TDS_LIMIT_PPM = 1000;
+// ประกาศ สธ. ฉบับที่ 61 (น้ำบริโภคในภาชนะบรรจุที่ปิดสนิท) + มอก.257-2549: ≤ 500 มก./ล. (Total Solids)
+export const TDS_LIMIT_PPM = 500;
 
 /** Fixed rule (always runs; final answer can never be better than this). */
 export function ruleCheck(input: CheckInput): { status: Status; reason: string } {
