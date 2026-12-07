@@ -88,8 +88,7 @@ firmware/
     node_msg.h                    copy ของ common/node_msg.h
     ca_cert.h                     root CA สาธารณะ (ใช้ตรวจ HTTPS)
   Node1_ESPNOW_Sender/          Node1 (เจ้าของ: Node1) — ตอนนี้ยังเป็นเวอร์ชันเก่า, รอเขียนใหม่เป็น v2
-  Node1_TDS_Test/               ทดสอบอ่าน TDS อย่างเดียว (เครื่องมือ)
-  Gateway_MAC/                  พิมพ์ MAC ของบอร์ด (เครื่องมือ)
+  Node2_Lid_Light/              Node2: ฝา (Hall ISR) + แสง BH1750 (เจ้าของ: Node2)
   secrets.example.h             แม่แบบ secrets.h (ดู §6)
 supabase/migrations/            SQL ของตาราง readings, checks (เจ้าของ: Gateway/backend)
 web/                            Next.js: API + dashboard → deploy อัตโนมัติขึ้น Vercel เมื่อ push เข้า main
@@ -100,8 +99,6 @@ web/                            Next.js: API + dashboard → deploy อัตโ
   components/dashboard/           การ์ด/กราฟของ dashboard
 docs/design/dashboard-mockup.dc.html   mockup ของ dashboard (อ้างอิงดีไซน์)
 ```
-
-> โฟลเดอร์ของ **Node2** ยังไม่มี — ให้เจ้าของสร้างเป็น `firmware/Node2_Lid_Light/`
 
 ## 5. ตั้งค่า Arduino IDE + library
 
@@ -124,7 +121,7 @@ docs/design/dashboard-mockup.dc.html   mockup ของ dashboard (อ้าง�
    | ESP32Servo | Gateway |
    | OneWire, DallasTemperature | Gateway |
    | Adafruit SSD1306, Adafruit GFX Library (+ Adafruit BusIO) | Gateway |
-   | BH1750 (by Christopher Laws) | Node2 |
+   | — (ใช้แค่ core: `Wire.h` อ่าน BH1750 เอง ไม่ต้องลง library) | Node2 |
    | — (ใช้แค่ core: `WiFi.h`, `esp_now.h`) | Node1 |
 
 ## 6. สร้าง secrets.h
@@ -134,7 +131,7 @@ docs/design/dashboard-mockup.dc.html   mockup ของ dashboard (อ้าง�
 ```bash
 cp firmware/secrets.example.h firmware/Gateway_ESPNOW_Receiver/secrets.h
 cp firmware/secrets.example.h firmware/Node1_ESPNOW_Sender/secrets.h
-cp firmware/secrets.example.h firmware/Node2_Lid_Light/secrets.h      # หลังสร้างโฟลเดอร์ Node2
+cp firmware/secrets.example.h firmware/Node2_Lid_Light/secrets.h
 ```
 
 | ค่า | Gateway | Node1 | Node2 |
@@ -333,7 +330,8 @@ RPC: `readings_bucketed(p_node_id, p_from, p_bucket_s)` → ค่าเฉล�
 
 ## 11. เริ่มทำงาน: Node2 — ฝา + แสง
 
-- **โฟลเดอร์:** `firmware/Node2_Lid_Light/` (สร้างใหม่ + copy `common/node_msg.h` และ `secrets.h`)
+- ✅ **สถานะ:** เสร็จ + ทดสอบบนบอร์ดแล้ว (2026-12-07) · ถ้าฝาเปิด/ปิดกลับด้าน → แก้ `MAGNET_MEANS_CLOSED` (1 = เจอแม่เหล็ก = ฝาปิด, 0 = กลับกัน)
+- **โฟลเดอร์:** `firmware/Node2_Lid_Light/` (copy `common/node_msg.h` และ `secrets.h`)
 - **บอร์ด:** ESP32-S3 · Hall KY-003 → **GPIO5** (`INPUT_PULLUP`, active LOW, ใช้ interrupt) · BH1750 → **SDA 8 / SCL 9**, `0x23`
 - **ต้องส่ง:**
   - `MSG_LID_EVENT` **ทันที**ที่ฝาเปลี่ยนสถานะ (debounce ~50 ms)
