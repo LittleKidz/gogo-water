@@ -2,15 +2,29 @@ import "server-only";
 import type { CheckInput, Status } from "./checkValidate";
 import { STATUSES, TDS_LIMIT_PPM } from "./checkValidate";
 
-// OpenRouter via plain REST (no SDK), OpenAI-compatible Chat Completions. Docs:
-//   https://openrouter.ai/docs/api-reference/chat-completion
-//   https://openrouter.ai/models  (model ids; ":free" = free tier, rate-limited, shared queue)
-// Tested 2026-12-08: nvidia/nemotron-3.5-super-vl:free answered in 0.7–1.1 s, correct + Thai OK;
-// google/gemma-4-31b-it:free and gemma-4-26b-a4b-it:free were all HTTP 429 (rate-limited upstream).
-// json_object (not json_schema) keeps any model working, even one without structured_outputs,
-// so we ask for json_object + describe the shape in the prompt, and validate the answer below.
+// AI chain (askAI): models are tried in order until one gives a valid answer, all inside TOTAL_TIMEOUT_MS.
+//   1. OPENROUTER_MODEL (default below)
+//   2. Gemini direct (GEMINI_API_KEY, GEMINI_MODEL) — its own Google quota, so it still answers when
+//      OpenRouter's free quota is used up. Skipped when GEMINI_API_KEY is not set.
+//   3. OPENROUTER_FALLBACKS, in order
+// All ":free" OpenRouter models share ONE daily quota per account (50/day; 1000/day once ≥ 10 credits were
+// bought). When a 429 says it is used up, the other ":free" models are skipped: they would fail the same way.
+// Docs: https://openrouter.ai/docs/api-reference/chat-completion · https://aistudio.google.com/api-reference/generate-content
+// Checked 2026-12-08: every model below listed with status ok + 100% uptime (GET /api/v1/models/:id/endpoints).
+// Live: nemotron-3.5-super-vl 0.7–1.5 s · Gemini flash-lite 1.1–5.5 s (once > 8 s) · the other ":free" models
+// could not be called live that day (free quota used up by testing) — run the chain check before relying on them.
 const DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl:free";
-const TIMEOUT_MS = 5000;
+const OPENROUTER_FALLBACKS = [
+  "google/gemma-4-31b-it:free", // provider Google AI Studio (was rate-limited upstream once)
+  "nvidia/nemotron-3.5-lightning:free", // provider Nvidia · no JSON mode: relies on the prompt + extractJson
+  "google/gemma-4-26b-a4b-it:free", // provider Google AI Studio
+];
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+
+// Gateway HTTP timeout is 10 s and the route also reads Supabase (≤ 1.5 s) and inserts: keep the AI ≤ 5 s.
+const TOTAL_TIMEOUT_MS = 5000;
+const ATTEMPT_TIMEOUT_MS = 3000; // one slow model can't eat the whole budget (unless it is the last one left)
+const MIN_ATTEMPT_MS = 1000; // less time left than this → don't start another model
 const MAX_TOKENS = 300; // answer is a tiny JSON — cap it so a rambling model can't blow the timeout
 export const MAX_REASON = 120;
 
@@ -22,6 +36,7 @@ function lidOpenWarnS(): number {
 }
 
 // Trend rule (prompt only): jump vs baseline, or a steady rise → warning, never unsafe.
+// Both are computed here and given to the model as yes/no facts (models misread the numbers).
 // Placeholders — tune with Node1's real noise level.
 const JUMP_PCT = 50;
 const JUMP_PPM = 100;
@@ -46,14 +61,31 @@ const systemPrompt = (lidWarnS: number) => `คุณคือระบบคั
 - lid_open_s กับ trigger "lid_closed": ฝาเพิ่งปิด หลังเปิดไป lid_open_s วินาที และค่าที่ส่งมาคือน้ำตัวอย่างหลังปิดฝา
   → ตัดสินจากค่าตัวอย่าง ไม่ต้องเตือนเพราะฝาอย่างเดียว
 - ค่า null แปลว่าไม่มีข้อมูล (เซนเซอร์ยังไม่ต่อ) ห้ามเดาค่า
-- ประวัติ: ผลตรวจตัวอย่างก่อนหน้าของ node เดียวกัน (เก่า→ใหม่) และ baseline_tds = median ของ tds_ppm ในประวัติ (คำนวณให้แล้ว)
-  · tds_ppm ปัจจุบันต่างจาก baseline_tds เกิน ${JUMP_PCT}% และเกิน ${JUMP_PPM} ppm = กระโดดผิดปกติ → warning
-  · tds_ppm ขึ้นต่อเนื่อง (ค่าในประวัติล่าสุดรวมค่าปัจจุบัน เพิ่มขึ้นติดกันอย่างน้อย ${RISE_STEPS} ครั้ง) → warning
-  · แนวโน้มทำให้เป็นได้แค่ warning ห้ามตอบ unsafe เพราะแนวโน้ม (unsafe มาจาก tds_ppm เกิน ${TDS_LIMIT_PPM} เท่านั้น)
+- baseline_tds: ระดับ TDS ปกติของน้ำ = median ของ tds_ppm จากผลตรวจที่ได้ safe ล่าสุด (คำนวณให้แล้ว · ไม่รวมน้ำที่เคยได้ warning/unsafe)
+  และบรรทัด "เทียบ baseline" = ผลต่างของ tds_ppm ปัจจุบันกับ baseline_tds และผลว่ากระโดดผิดปกติไหม (คำนวณให้แล้ว ห้ามคำนวณเอง)
+  · "กระโดดผิดปกติ: ใช่" (สูงกว่า baseline เกิน ${JUMP_PCT}% และเกิน ${JUMP_PPM} ppm) → warning
+  · "กระโดดผิดปกติ: ไม่ใช่" → ห้ามเตือนเพราะเทียบกับ baseline (ขยับเล็กน้อย หรือต่ำกว่า baseline เช่น เพิ่งเปลี่ยนน้ำ ถือว่าปกติ)
+  · baseline_tds เป็น null = ยังไม่มีระดับปกติ ข้ามข้อนี้
+- ประวัติ: ค่าจากการตรวจตัวอย่างล่าสุดของ node เดียวกัน (เก่า→ใหม่)
+  และบรรทัด "ขึ้นติดกัน" = จำนวนครั้งที่ TDS สูงขึ้นติดกันจนถึงค่าปัจจุบัน (คำนวณให้แล้ว ห้ามนับเอง)
+  · "ขึ้นต่อเนื่อง: ใช่" (ขึ้นติดกันอย่างน้อย ${RISE_STEPS} ครั้ง) → warning
+  · "ขึ้นต่อเนื่อง: ไม่ใช่" → ห้ามเตือนเพราะประวัติ · tds_ppm ต่ำกว่าค่าในประวัติไม่ใช่เหตุให้เตือน (เช่น เพิ่งเปลี่ยนน้ำใหม่)
   · ประวัติว่าง = ประเมินจากค่าปัจจุบันตามปกติ
-  · ถ้าเตือนเพราะแนวโน้ม reason ต้องอ้างตัวเลข ทั้งค่าปัจจุบันและ baseline เช่น "TDS 450 ppm สูงกว่าค่าปกติ (median 125 ppm)"
+- แนวโน้ม (กระโดดหรือขึ้นต่อเนื่อง) ทำให้เป็นได้แค่ warning · ถ้าเตือนเพราะแนวโน้ม reason ต้องอ้างตัวเลข
+  เช่น "TDS 450 ppm สูงกว่าค่าปกติ (median 125 ppm)" หรือ "TDS ขึ้นติดกัน 4 ครั้ง (+60 ppm)"
+- unsafe ได้เฉพาะเมื่อ tds_ppm เกิน ${TDS_LIMIT_PPM} เท่านั้น เหตุอื่นทุกข้อ (แนวโน้ม แสง ฝา ความขุ่น ประวัติ) เป็นได้แค่ warning
 ตอบ status เป็น safe, warning หรือ unsafe และ reason เป็นภาษาไทยสั้น ๆ ไม่เกิน ${MAX_REASON} ตัวอักษร
 ตอบเป็น JSON object เดียวเท่านั้น ห้ามมีข้อความอื่นหรือ markdown รูปแบบ: {"status":"safe|warning|unsafe","reason":"..."}`;
+
+// Gemini supports a real schema; OpenRouter models get json_object + the shape described in the prompt.
+const RESPONSE_SCHEMA = {
+  type: "object",
+  properties: {
+    status: { type: "string", enum: STATUSES },
+    reason: { type: "string", description: `ภาษาไทย ไม่เกิน ${MAX_REASON} ตัวอักษร` },
+  },
+  required: ["status", "reason"],
+};
 
 /** CheckInput + Node2 light the server looked up (not sent by the Gateway). */
 export type AiInput = CheckInput & { light_lux: number | null };
@@ -64,7 +96,6 @@ export type HistoryRow = {
   tds_ppm: number | null;
   turbidity: number | null;
   temp_c: number | null;
-  status: string | null;
 };
 
 function median(xs: number[]): number | null {
@@ -74,23 +105,55 @@ function median(xs: number[]): number | null {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
-const cell = (v: number | string | null) => (v === null ? "-" : String(v));
+const isNum = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
+const cell = (v: number | null) => (v === null ? "-" : String(v));
+const round1 = (x: number) => Math.round(x * 10) / 10;
+const signed = (x: number) => `${x > 0 ? "+" : ""}${round1(x)}`;
 
-/** User message: current values + short history table (oldest → newest) + baseline. */
-function userMessage(input: AiInput, history: HistoryRow[]): string {
+/** Consecutive TDS rises ending at the current sample (history oldest → newest, then current). */
+function riseRun(history: HistoryRow[], current: number): { steps: number; total: number } {
+  const xs = [...history.map((h) => h.tds_ppm).filter(isNum), current];
+  let i = xs.length - 1;
+  while (i > 0 && xs[i] > xs[i - 1]) i--;
+  return { steps: xs.length - 1 - i, total: current - xs[i] };
+}
+
+/**
+ * User message: current values + baseline (median TDS of recent SAFE checks) + short history table of
+ * recent checks of any status (oldest → newest). Jump and rise are pre-computed as yes/no facts —
+ * models misread such comparisons when left to do the maths.
+ */
+function userMessage(input: AiInput, history: HistoryRow[], safeTds: number[]): string {
   const now = Date.now();
-  const tds = history.map((h) => h.tds_ppm).filter((x): x is number => typeof x === "number" && Number.isFinite(x));
-  const base = median(tds);
+  const safe = safeTds.filter(isNum);
+  const base = median(safe);
   const lines = [`ค่าปัจจุบัน: ${JSON.stringify(input)}`];
+  if (base === null) {
+    lines.push("baseline_tds: null (ยังไม่มีผลตรวจที่ safe)");
+  } else {
+    lines.push(`baseline_tds (median ของ ${safe.length} ครั้งล่าสุดที่ safe): ${round1(base)}`);
+    if (input.tds_ppm !== null) {
+      const d = input.tds_ppm - base;
+      const pct = base > 0 ? `${signed((d / base) * 100)}%` : "-";
+      const dir = d > 0 ? "สูงกว่า" : d < 0 ? "ต่ำกว่า" : "เท่ากับ";
+      const jump = d > (base * JUMP_PCT) / 100 && d > JUMP_PPM; // upward only
+      lines.push(`เทียบ baseline: ${signed(d)} ppm (${pct}) → ${dir} baseline · กระโดดผิดปกติ: ${jump ? "ใช่" : "ไม่ใช่"}`);
+    }
+  }
   if (history.length === 0) {
     lines.push("ประวัติ: ไม่มี");
   } else {
-    lines.push("ประวัติ (เก่า→ใหม่): นาทีก่อน | tds_ppm | turbidity | temp_c | status");
+    // no status column: earlier verdicts made the model judge the current sample by them (e.g. warn after a refill)
+    lines.push("ประวัติ (เก่า→ใหม่): นาทีก่อน | tds_ppm | turbidity | temp_c");
     for (const h of history) {
       const ago = Math.max(0, Math.round((now - Date.parse(h.created_at)) / 60000));
-      lines.push(`${Number.isFinite(ago) ? ago : "-"} | ${cell(h.tds_ppm)} | ${cell(h.turbidity)} | ${cell(h.temp_c)} | ${cell(h.status)}`);
+      lines.push(`${Number.isFinite(ago) ? ago : "-"} | ${cell(h.tds_ppm)} | ${cell(h.turbidity)} | ${cell(h.temp_c)}`);
     }
-    lines.push(`baseline_tds (median): ${base === null ? "null" : Math.round(base * 10) / 10}`);
+    if (input.tds_ppm !== null) {
+      const r = riseRun(history, input.tds_ppm);
+      const rise = r.steps >= RISE_STEPS;
+      lines.push(`ขึ้นติดกัน: ${r.steps} ครั้ง${r.steps > 0 ? ` (${signed(r.total)} ppm)` : ""} · ขึ้นต่อเนื่อง: ${rise ? "ใช่" : "ไม่ใช่"}`);
+    }
   }
   return lines.join("\n");
 }
@@ -103,51 +166,147 @@ function extractJson(text: string): unknown {
   return JSON.parse(text.slice(start, end + 1));
 }
 
-export type AiResult = { ok: true; status: Status; reason: string } | { ok: false; why: string };
+/** One model's answer, or a short failure category safe to log (no key, no response body). */
+type Answer = { ok: true; status: Status; reason: string } | { ok: false; why: string };
 
-/**
- * Ask the AI (OpenRouter). Never throws. On any failure returns { ok:false, why } where `why` is a
- * short category safe to log (no key, no response body).
- */
-export async function askAI(input: AiInput, history: HistoryRow[] = []): Promise<AiResult> {
-  const key = process.env.OPENROUTER_API_KEY;
-  if (!key) return { ok: false, why: "no key" };
-  const model = process.env.OPENROUTER_MODEL || DEFAULT_MODEL;
-  if (!/^[a-z0-9._\-/:]+$/i.test(model)) return { ok: false, why: "bad model name" };
+function parseAnswer(text: unknown): Answer {
+  if (typeof text !== "string") return { ok: false, why: "no text" };
+  let out: { status?: unknown; reason?: unknown } | null;
+  try {
+    out = extractJson(text) as typeof out;
+  } catch {
+    return { ok: false, why: "bad json" };
+  }
+  if (!STATUSES.includes(out?.status as Status)) return { ok: false, why: "bad status" };
+  if (typeof out?.reason !== "string" || out.reason.trim() === "") return { ok: false, why: "bad reason" };
+  return { ok: true, status: out.status as Status, reason: [...out.reason.trim()].slice(0, MAX_REASON).join("") };
+}
 
+/** POST JSON with a timeout. Never throws. */
+async function postJson(
+  url: string,
+  headers: Record<string, string>,
+  body: unknown,
+  timeoutMs: number,
+): Promise<{ ok: true; data: unknown } | { ok: false; why: string }> {
   let res: Response;
   try {
-    res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: "system", content: systemPrompt(lidOpenWarnS()) },
-          { role: "user", content: userMessage(input, history) },
-        ],
-        response_format: { type: "json_object" },
-        reasoning: { enabled: false }, // thinking would blow the 5 s budget
-        temperature: 0,
-        max_tokens: MAX_TOKENS,
-      }),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
       cache: "no-store",
     });
   } catch (e) {
     return { ok: false, why: e instanceof Error && e.name === "TimeoutError" ? "timeout" : "network" };
   }
-  if (!res.ok) return { ok: false, why: `http ${res.status}` };
-
+  if (!res.ok) {
+    // read only to spot OpenRouter's shared free quota ("free-models-per-day") — never logged
+    const text = await res.text().catch(() => "");
+    return { ok: false, why: res.status === 429 && text.includes("free-models-per-day") ? "quota" : `http ${res.status}` };
+  }
   try {
-    const data = await res.json();
-    const text: unknown = data?.choices?.[0]?.message?.content;
-    if (typeof text !== "string") return { ok: false, why: "no text" };
-    const out = extractJson(text) as { status?: unknown; reason?: unknown };
-    if (!STATUSES.includes(out?.status as Status)) return { ok: false, why: "bad status" };
-    if (typeof out.reason !== "string" || out.reason.trim() === "") return { ok: false, why: "bad reason" };
-    return { ok: true, status: out.status as Status, reason: [...out.reason.trim()].slice(0, MAX_REASON).join("") };
+    return { ok: true, data: await res.json() };
   } catch (e) {
     return { ok: false, why: e instanceof Error && e.name === "TimeoutError" ? "timeout" : "bad json" };
   }
+}
+
+async function askOpenRouter(key: string, model: string, sys: string, user: string, timeoutMs: number): Promise<Answer> {
+  if (!/^~?[a-z0-9._\-/:]+$/i.test(model)) return { ok: false, why: "bad model name" };
+  const r = await postJson(
+    "https://openrouter.ai/api/v1/chat/completions",
+    { Authorization: `Bearer ${key}` },
+    {
+      model,
+      messages: [
+        { role: "system", content: sys },
+        { role: "user", content: user },
+      ],
+      response_format: { type: "json_object" }, // models without JSON mode ignore it; the prompt asks for JSON too
+      reasoning: { enabled: false }, // thinking would blow the time budget
+      temperature: 0,
+      max_tokens: MAX_TOKENS,
+    },
+    timeoutMs,
+  );
+  if (!r.ok) return r;
+  const data = r.data as { choices?: { message?: { content?: unknown } }[] } | null;
+  return parseAnswer(data?.choices?.[0]?.message?.content);
+}
+
+async function askGemini(key: string, model: string, sys: string, user: string, timeoutMs: number): Promise<Answer> {
+  if (!/^[a-z0-9.\-]+$/i.test(model)) return { ok: false, why: "bad model name" };
+  const r = await postJson(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+    { "x-goog-api-key": key }, // key in header, never in URL
+    {
+      systemInstruction: { parts: [{ text: sys }] },
+      contents: [{ role: "user", parts: [{ text: user }] }],
+      generationConfig: { responseMimeType: "application/json", responseJsonSchema: RESPONSE_SCHEMA, temperature: 0 },
+    },
+    timeoutMs,
+  );
+  if (!r.ok) return r;
+  const data = r.data as { candidates?: { content?: { parts?: { text?: unknown }[] } }[] } | null;
+  return parseAnswer(data?.candidates?.[0]?.content?.parts?.[0]?.text);
+}
+
+type Attempt = { name: string; free: boolean; run: (timeoutMs: number) => Promise<Answer> };
+
+/** The chain from env: primary OpenRouter model → Gemini direct → OpenRouter fallbacks (see top of file). */
+function buildChain(sys: string, user: string): Attempt[] {
+  const chain: Attempt[] = [];
+  const orKey = process.env.OPENROUTER_API_KEY;
+  const gKey = process.env.GEMINI_API_KEY;
+  const primary = process.env.OPENROUTER_MODEL || DEFAULT_MODEL;
+  const viaOpenRouter = (key: string, model: string): Attempt => ({
+    name: model,
+    free: model.endsWith(":free"),
+    run: (t) => askOpenRouter(key, model, sys, user, t),
+  });
+  if (orKey) chain.push(viaOpenRouter(orKey, primary));
+  if (gKey) {
+    const model = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+    chain.push({ name: `gemini/${model}`, free: false, run: (t) => askGemini(gKey, model, sys, user, t) });
+  }
+  if (orKey) {
+    for (const m of OPENROUTER_FALLBACKS) if (m !== primary) chain.push(viaOpenRouter(orKey, m));
+  }
+  return chain;
+}
+
+export type AiResult =
+  | { ok: true; status: Status; reason: string; model: string; failed: string[] }
+  | { ok: false; why: string };
+
+/**
+ * Ask the AI chain. Never throws. Success says which model answered and which failed before it;
+ * failure returns `why` = the failures joined (short categories, safe to log: no key, no response body).
+ */
+export async function askAI(input: AiInput, history: HistoryRow[] = [], safeTds: number[] = []): Promise<AiResult> {
+  const chain = buildChain(systemPrompt(lidOpenWarnS()), userMessage(input, history, safeTds));
+  if (chain.length === 0) return { ok: false, why: "no key" };
+
+  const deadline = Date.now() + TOTAL_TIMEOUT_MS;
+  const failed: string[] = [];
+  let freeQuotaGone = false;
+  const usable = (a: Attempt) => !(freeQuotaGone && a.free);
+
+  for (let i = 0; i < chain.length; i++) {
+    const a = chain[i];
+    if (!usable(a)) continue;
+    const left = deadline - Date.now();
+    if (left < MIN_ATTEMPT_MS) {
+      failed.push("out of time");
+      break;
+    }
+    const more = chain.slice(i + 1).some(usable);
+    const r = await a.run(more ? Math.min(left, ATTEMPT_TIMEOUT_MS) : left);
+    if (r.ok) return { ...r, model: a.name, failed };
+    failed.push(`${a.name}: ${r.why}`);
+    if (r.why === "quota") freeQuotaGone = true;
+  }
+  return { ok: false, why: failed.join(" · ") };
 }

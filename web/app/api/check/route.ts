@@ -1,6 +1,6 @@
 import { after } from "next/server";
 import { json, readDeviceJson } from "@/lib/auth";
-import { type CheckInput, rank, ruleCheck, validateCheck, worse } from "@/lib/checkValidate";
+import { type CheckInput, rank, ruleCheck, type Status, TDS_LIMIT_PPM, validateCheck, worse } from "@/lib/checkValidate";
 import { askAI, type HistoryRow, MAX_REASON } from "@/lib/ai";
 import { notifyLidOpen, notifyLight, notifyUnsafe } from "@/lib/line";
 import { getAdminClient } from "@/lib/supabase/server";
@@ -48,9 +48,14 @@ async function node2Context(): Promise<Node2Context> {
   }
 }
 
-// Recent checks of the same node → the AI compares the current sample with a baseline / trend.
+// Recent checks of the same node (any status) → the AI looks for a steady rise.
 const HISTORY_LIMIT = 5;
 const HISTORY_TIMEOUT_MS = 1500;
+
+// Baseline = "normal" TDS from recent checks the AI judged safe, so dirty water never becomes the norm.
+// Rows older than BASELINE_MAX_AGE_DAYS are forgotten: if the water source really changes, warnings stop after that.
+const BASELINE_LIMIT = 20;
+const BASELINE_MAX_AGE_DAYS = 7;
 
 /**
  * Last HISTORY_LIMIT checks of this node that measured a sample (tds_ppm not null, trigger ≠ lid_open),
@@ -61,7 +66,7 @@ async function checkHistory(nodeId: number): Promise<HistoryRow[]> {
   try {
     const r = await getAdminClient()
       .from("checks")
-      .select("created_at, tds_ppm, turbidity, temp_c, status")
+      .select("created_at, tds_ppm, turbidity, temp_c")
       .eq("node_id", nodeId)
       .not("tds_ppm", "is", null)
       .neq("trigger", "lid_open")
@@ -75,6 +80,40 @@ async function checkHistory(nodeId: number): Promise<HistoryRow[]> {
     return ((r.data ?? []) as HistoryRow[]).reverse();
   } catch (e) {
     console.warn("[check] history lookup skipped:", e instanceof Error ? e.name : "error");
+    return [];
+  }
+}
+
+/**
+ * TDS of this node's last BASELINE_LIMIT sample checks with status "safe" decided WITH the AI
+ * (source "ai"), not older than BASELINE_MAX_AGE_DAYS. Rule-only rows are left out: without the AI
+ * any TDS ≤ 500 ppm is "safe", so they could let dirty water into the baseline.
+ * Never throws: any error/timeout → [] (no baseline) and the check goes on.
+ */
+async function safeTdsHistory(nodeId: number): Promise<number[]> {
+  try {
+    const since = new Date(Date.now() - BASELINE_MAX_AGE_DAYS * 86_400_000).toISOString();
+    const r = await getAdminClient()
+      .from("checks")
+      .select("tds_ppm")
+      .eq("node_id", nodeId)
+      .eq("status", "safe")
+      .eq("source", "ai")
+      .not("tds_ppm", "is", null)
+      .neq("trigger", "lid_open")
+      .gte("created_at", since)
+      .order("created_at", { ascending: false })
+      .limit(BASELINE_LIMIT)
+      .abortSignal(AbortSignal.timeout(HISTORY_TIMEOUT_MS));
+    if (r.error) {
+      console.warn("[check] baseline lookup failed:", r.error.message);
+      return [];
+    }
+    return (r.data ?? [])
+      .map((row: { tds_ppm: unknown }) => row.tds_ppm)
+      .filter((x): x is number => typeof x === "number" && Number.isFinite(x));
+  } catch (e) {
+    console.warn("[check] baseline lookup skipped:", e instanceof Error ? e.name : "error");
     return [];
   }
 }
@@ -148,10 +187,14 @@ export async function POST(request: Request) {
 
   const rule = ruleCheck(input);
 
-  const [node2, history] = await Promise.all([node2Context(), checkHistory(input.node_id)]);
+  const [node2, history, safeTds] = await Promise.all([
+    node2Context(),
+    checkHistory(input.node_id),
+    safeTdsHistory(input.node_id),
+  ]);
 
   const t0 = Date.now();
-  const ai = await askAI({ ...input, ...node2 }, history);
+  const ai = await askAI({ ...input, ...node2 }, history, safeTds);
   const aiLatency = Date.now() - t0;
 
   let status = rule.status;
@@ -159,8 +202,22 @@ export async function POST(request: Request) {
   let source: "ai" | "rule_only";
   if (ai.ok) {
     source = "ai";
-    status = worse(ai.status, rule.status);
-    reason = rank(rule.status) > rank(ai.status) ? rule.reason : ai.reason;
+    const before = ai.failed.length ? ` (failed first: ${ai.failed.join(" · ")})` : "";
+    console.log(`[check] AI answered by ${ai.model} in ${aiLatency} ms${before}`);
+    // By design only TDS above the limit makes water unsafe, and the rule already catches that.
+    // Trend, light, lid and turbidity can only warn, so an AI "unsafe" without it counts as "warning".
+    // Its reason is dropped then: in tests it came with false claims such as "TDS 120 ppm เกิน 500 ppm".
+    let aiStatus: Status = ai.status;
+    let aiReason = ai.reason;
+    if (ai.status === "unsafe" && rule.status !== "unsafe") {
+      console.warn("[check] AI said unsafe below the TDS limit → warning");
+      aiStatus = "warning";
+      aiReason = input.tds_ppm === null
+        ? rule.reason
+        : `TDS ${Math.round(input.tds_ppm)} ppm ยังไม่เกินเกณฑ์ ${TDS_LIMIT_PPM} ppm แต่ AI ให้เฝ้าระวัง`;
+    }
+    status = worse(aiStatus, rule.status);
+    reason = rank(rule.status) > rank(aiStatus) ? rule.reason : aiReason;
   } else {
     console.warn("[check] AI unavailable:", ai.why); // category only — no key, no upstream body
     source = "rule_only";
