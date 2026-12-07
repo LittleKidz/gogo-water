@@ -69,7 +69,7 @@ const uint32_t SAMPLE_OPEN_MS    = 2000;               // servo open: water runs
 const uint32_t SAMPLE_SETTLE_MS  = 6000;               // after closing: wait for a Node1 reading of the sample
 const uint32_t BOOT_DELAY_MS     = 5000;               // first (boot) sample no earlier than this after boot
 const uint32_t LID_WAIT_MS       = 15000;              // boot sample waits this much longer for Node2 (lid state)
-const float    TDS_LIMIT         = 1000.0;             // local rule (ppm)
+const float    TDS_LIMIT         = 500.0;              // local rule (ppm) · ประกาศ สธ. ฉบับที่ 61 + มอก.257-2549: ≤ 500 มก./ล.
 const uint32_t CHECK_WAIT_MS     = 30000;              // CHECKING: loop shows CHECKING at most this long
 const uint32_t CHECK_RETRY_MS    = 60000;              // after a failed sample/check, retry sooner than the interval
 const uint32_t LID_MIN_OPEN_S    = 2;                  // shorter = lid bounce -> ignored completely
