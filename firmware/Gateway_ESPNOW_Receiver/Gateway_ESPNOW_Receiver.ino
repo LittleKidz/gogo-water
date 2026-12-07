@@ -8,22 +8,33 @@
 // The hotspot must be 2.4 GHz (iPhone: "Maximize Compatibility" on).
 //
 // Two tasks — the tap NEVER waits for the network:
-//   core 1  loop()     : ultrasonic -> state machine -> servo / 8 s timeout · DS18B20 · OLED
-//   core 0  cloudTask  : WiFi + ESP-NOW · rx queue -> POST /api/ingest · POST /api/check
-//   ESP-NOW callback --rxQueue--> cloudTask        loop --checkQueue--> cloudTask
-//   loop uartPoll()  --rxQueue--> cloudTask        (both links feed the same queue -> same handling)
+//   core 1  loop()     : ultrasonic -> state machine -> servo · DS18B20 · OLED · uartPoll (Node1)
+//   core 0  cloudTask  : WiFi + ESP-NOW · rx queue -> POST /api/ingest · POST /api/check · decides WHEN to sample
+//   ESP-NOW callback --rxQueue--> cloudTask        loop uartPoll() --rxQueue--> cloudTask
+//   cloudTask --sh.sampleReqId--> loop (please take a sample)   loop --checkQueue--> cloudTask (here is the sample)
+//   Only loop moves the servo. Only cloudTask does HTTPS. Shared data in `sh`, guarded by a spinlock.
 //
 // Wired link (Node1 browns out when its Wi-Fi radio starts):
 //   Node1 GPIO17 (TX) -> Gateway GPIO16 (RX2) · GND -> GND (must be shared) · 115200 8N1
 //   frame: 0xAA 0x55 | NodeMsg (40 bytes) | XOR of the 40 NodeMsg bytes
 //   bad XOR -> uart_bad++ · bad version/type/node_id -> rejected++ (same check as ESP-NOW)
-//   cloudTask writes results into `sh` (shared struct, guarded by a spinlock); loop only reads it.
 //
-// Water decision (waterSafe):
-//   cloud result unsafe -> false · safe / warning -> true (warning shows "WARN")
-//   AND live guard: needs a FRESH Node1 TDS (< TDS_STALE_MS old) that is <= TDS_LIMIT
-//   no cloud result yet, or last /api/check failed -> local rule only (fail-safe):
-//   fresh TDS <= TDS_LIMIT -> true, otherwise false.
+// Why "sampling": the TDS/turbidity probes sit in a measuring chamber under the cup grid. The chamber has
+// a drain hole, so it is dry most of the time -> Node1 values mean something ONLY right after we let some
+// water run into it. Every check therefore starts with a sample:
+//   SAMPLING : no cup -> servo open SAMPLE_OPEN_MS -> close -> wait SAMPLE_SETTLE_MS
+//              -> sample = latest Node1 value received AFTER the servo closed (none -> sample failed)
+//              cup seen while the servo is open -> close at once, sample cancelled, wait for the cup to go
+//   CHECKING : cloudTask POSTs /api/check with the sample -> result stored in sh
+//   Triggers that sample: boot (5 s after boot, Wi-Fi up) · periodic (DEMO 2 min / real 6 h) · lid_closed
+//   Trigger without a sample: lid_open (lid open >= 60 s, uses the last sample's values, log/alert only)
+//
+// Water decision (decide(), when a cup is placed — no network call):
+//   lid open >= LID_MIN_OPEN_S          -> no water ("lid open") until closed AND a new sample is checked
+//   no result / older than RESULT_MAX_AGE_MS -> no water ("checking")
+//   sampleTds > TDS_LIMIT or cloud unsafe    -> no water ("not safe")
+//   cloud safe / warning                    -> water (warning shows "WARN")
+//   cloud failed for that sample            -> local rule only: sampleTds <= TDS_LIMIT -> water ("AI OFF")
 
 #include <WiFi.h>
 #include <esp_now.h>
@@ -45,21 +56,21 @@
 #include "node_msg.h"    // NodeMsg v2 (copy of firmware/common/node_msg.h)
 
 // ================= Modes =================
-#define DEMO_MODE  1     // 1 = periodic check every 5 min (demo) · 0 = every 6 h (real use)
+#define DEMO_MODE  1     // 1 = periodic sample+check every 2 min (demo) · 0 = every 6 h (real use)
 #define TEST_MODE  1     // 1 = Serial commands: "tds <ppm>", "check", "cup", "help"
 
-// ================= Cloud check settings =================
-const uint32_t CHECK_INTERVAL_MS = DEMO_MODE ? 5UL * 60 * 1000 : 6UL * 60 * 60 * 1000;
-const float    TDS_DELTA         = 50.0;               // ppm change since last check -> trigger "delta"
-const float    TDS_LIMIT         = 1000.0;             // local rule / live guard (ppm)
-const uint32_t CHECK_WAIT_MS     = 6000;               // CHECKING: max wait for the cloud answer
-const uint32_t RESULT_MAX_AGE_MS = 10UL * 60 * 1000;   // CHECKING fallback: reuse last result if younger
-const uint32_t TDS_STALE_MS      = 60000;              // Node1 value older than this = no value
-const uint32_t BOOT_WAIT_TDS_MS  = 15000;              // boot check waits this long for a first TDS
-const uint32_t CHECK_RETRY_MS    = 60000;              // after a failed check, retry sooner than the interval
-const uint32_t DELTA_MIN_GAP_MS  = 20000;              // at most one "delta" check per 20 s
-const uint32_t LID_MIN_OPEN_S    = 2;                  // lid must have been open this long to trigger "lid_closed"
-const uint32_t LID_CHECK_GAP_MS  = 30000;              // at most one "lid_closed" check per 30 s
+// ================= Sample / check settings =================
+const uint32_t CHECK_INTERVAL_MS = DEMO_MODE ? 2UL * 60 * 1000 : 6UL * 60 * 60 * 1000;
+// a result older than this -> no water. Real mode: must outlive the 6 h interval, or the tap would stay shut.
+const uint32_t RESULT_MAX_AGE_MS = DEMO_MODE ? 5UL * 60 * 1000 : CHECK_INTERVAL_MS + 15UL * 60 * 1000;
+const uint32_t SAMPLE_OPEN_MS    = 2000;               // servo open: water runs into the measuring chamber
+const uint32_t SAMPLE_SETTLE_MS  = 6000;               // after closing: wait for a Node1 reading of the sample
+const uint32_t BOOT_DELAY_MS     = 5000;               // first (boot) sample no earlier than this after boot
+const float    TDS_LIMIT         = 1000.0;             // local rule (ppm)
+const uint32_t CHECK_WAIT_MS     = 30000;              // CHECKING: loop shows CHECKING at most this long
+const uint32_t CHECK_RETRY_MS    = 60000;              // after a failed sample/check, retry sooner than the interval
+const uint32_t LID_MIN_OPEN_S    = 2;                  // shorter = lid bounce -> ignored completely
+const uint32_t LID_LONG_OPEN_S   = 60;                 // open this long -> check with trigger "lid_open"
 const uint32_t HTTP_TIMEOUT_MS   = 10000;
 #define RX_QUEUE_LEN    32
 #define BATCH_MAX       10
@@ -76,8 +87,8 @@ const float OPEN_CM = 10.0, CLOSE_CM = 15.0;
 const int NEED_OPEN = 3;
 const unsigned long TIMEOUT_MS = 8000;
 
-enum State { WAIT_CUP, CHECKING, OPEN, WAIT_REMOVE };
-const char* NAMES[] = { "WAIT CUP", "CHECKING", "OPEN", "REMOVE CUP" };
+enum State { WAIT_CUP, SAMPLING, CHECKING, OPEN, WAIT_REMOVE };
+const char* NAMES[] = { "WAIT CUP", "SAMPLING", "CHECKING", "OPEN", "REMOVE CUP" };
 State st = WAIT_CUP;
 
 Servo s;
@@ -87,38 +98,57 @@ Adafruit_SSD1306 oled(128, 64, &Wire, -1);
 bool oledOk = false;
 
 bool waterSafe = false;                 // decided every tick by decide()
-const char* safeLabel = "AI OFF";       // OLED top line: SAFE / WARN / UNSAFE / AI OFF
+const char* safeLabel = "NO DATA";      // OLED top line: SAFE / WARN / UNSAFE / AI OFF / LID / NO DATA
+const char* noWhy = "checking";         // why there is no water: "not safe" / "checking" / "lid open"
+const char* removeNote = "";            // OLED line in WAIT_REMOVE
 float tempC = NAN, lastCm = -1;
-unsigned long tRead = 0, tMove = 0, tOpen = 0, tTemp = 0, tOled = 0, tCheck = 0;
+unsigned long tRead = 0, tMove = 0, tOpen = 0, tTemp = 0, tOled = 0, tCheck = 0, tPhase = 0;
 int hits = 0; uint16_t hist = 0;
 uint32_t simCupUntil = 0;
 
+// sampling round as seen by the loop
+uint8_t  samplePhase = 0;               // 0 = servo open · 1 = settle
+uint32_t curReqId = 0, sentReqId = 0, curEpoch = 0, servoClosedAt = 0;
+const char* curTrig = "";
+float fakeTds = NAN;                    // TEST_MODE "tds <ppm>": replaces the next sample's TDS (one shot)
+
 // ================= Shared between loop (core 1) and cloudTask (core 0) =================
 enum Verdict : int8_t { V_NONE = -1, V_SAFE = 0, V_WARN = 1, V_UNSAFE = 2 };
-struct Decision { bool safe; const char* label; };        // result of decide()
+struct Decision { bool safe; const char* label; const char* why; };   // result of decide()
 
 struct Shared {
-  // latest Node1 values (written by cloudTask)
+  // latest Node1 values + millis() when received (UART: uartPoll on core 1 · ESP-NOW: handleRx)
   float    tdsPpm  = NAN;
   float    turbMv  = NAN;
-  uint32_t tdsAt   = 0;        // millis() when received, 0 = never
+  uint32_t tdsAt   = 0;        // 0 = never
   // gateway water temperature (written by loop)
   float    tempC   = NAN;
-  // last SUCCESSFUL /api/check (written by cloudTask)
-  int8_t   cloud   = V_NONE;
+  // last sample result (written by cloudTask when a round finishes; cleared when the lid opens >= 2 s)
+  bool     resultValid = false;
+  float    sampleTds   = NAN;
+  float    sampleTurb  = NAN;
+  uint32_t sampleAt    = 0;
+  int8_t   cloud   = V_NONE;   // V_NONE = /api/check failed for this sample -> local rule only
   bool     cloudAi = false;    // false = server answered with source "rule_only"
-  uint32_t cloudAt = 0;
-  bool     lastCheckFailed = false;
-  // answer to the loop's request
-  uint32_t doneId  = 0;
-  bool     doneOk  = false;
+  // lid (written by cloudTask)
+  bool     lidOpen    = false; // open right now (any time)
+  bool     lidBlocked = false; // open >= LID_MIN_OPEN_S and still open
+  uint32_t lidEpoch   = 0;     // +1 every time the lid has been open >= LID_MIN_OPEN_S
+  // cloudTask -> loop: please take a sample
+  uint32_t    sampleReqId = 0;
+  const char* sampleTrig  = "";
+  // cloudTask -> loop: round finished
+  uint32_t doneId = 0;
+  // loop -> cloudTask: TEST_MODE asks for a sample+check
+  bool     testReq = false;
 };
 Shared sh;
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 
-// fake = TEST_MODE "tds" (never uploaded) · viaUart = came over the wire (no RSSI -> "rssi":null)
-struct RxItem { NodeMsg msg; int8_t rssi; bool fake; bool viaUart; };
-struct CheckReq { uint32_t id; const char* trigger; };     // id 0 = nobody waits for the answer
+// viaUart = came over the wire (no RSSI -> "rssi":null)
+struct RxItem { NodeMsg msg; int8_t rssi; bool viaUart; };
+// loop -> cloudTask: the sample of round `id` (sampleOk false = no Node1 value after closing the tap)
+struct CheckReq { uint32_t id; const char* trigger; float tds; float turb; uint32_t epoch; bool sampleOk; };
 
 QueueHandle_t rxQueue, checkQueue;
 volatile uint32_t dropped = 0, rejected = 0, uartBad = 0;
@@ -131,7 +161,6 @@ bool msgValid(const NodeMsg &m) {
          (m.type == MSG_READING || m.type == MSG_LID_EVENT) &&
          m.node_id >= 1 && m.node_id <= 32;
 }
-uint32_t reqId = 0;                                        // loop's last CHECKING request
 
 // ======================================================================
 //                              TAP (loop, core 1)
@@ -163,51 +192,90 @@ void updateTemp() {                       // อ่านผลรอบก่�
   portENTER_CRITICAL(&mux); sh.tempC = tempC; portEXIT_CRITICAL(&mux);
 }
 
-// fallback = true when the cloud did not answer in time / failed: reuse a result younger than RESULT_MAX_AGE_MS
-Decision decide(uint32_t now, bool fallback) {
+// May a cup get water right now? Uses ONLY the last sample result — never the live (dry-chamber) Node1 value.
+Decision decide(uint32_t now) {
   portENTER_CRITICAL(&mux);
-  Shared v = sh;
+  bool blocked = sh.lidBlocked, valid = sh.resultValid, ai = sh.cloudAi;
+  float tds = sh.sampleTds; uint32_t at = sh.sampleAt; int8_t cloud = sh.cloud;
   portEXIT_CRITICAL(&mux);
 
-  bool tdsFresh = v.tdsAt && (now - v.tdsAt < TDS_STALE_MS) && !isnan(v.tdsPpm);
-  bool localOk  = tdsFresh && v.tdsPpm <= TDS_LIMIT;           // local rule = live guard
-
-  bool useCloud = v.cloud != V_NONE &&
-                  (fallback ? (now - v.cloudAt < RESULT_MAX_AGE_MS) : !v.lastCheckFailed);
-  if (!useCloud) return { localOk, "AI OFF" };
-
-  bool safe = (v.cloud != V_UNSAFE) && localOk;
-  if (!safe) return { false, "UNSAFE" };
-  if (!v.cloudAi) return { true, "AI OFF" };                     // server fell back to its rule
-  return { true, v.cloud == V_WARN ? "WARN" : "SAFE" };
+  if (blocked) return { false, "LID", "lid open" };
+  if (!valid || now - at >= RESULT_MAX_AGE_MS) return { false, "NO DATA", "checking" };
+  if (isnan(tds) || tds > TDS_LIMIT) return { false, "UNSAFE", "not safe" };   // local rule
+  if (cloud == V_NONE) return { true, "AI OFF", "" };                          // cloud failed -> local rule only
+  if (cloud == V_UNSAFE) return { false, "UNSAFE", "not safe" };
+  if (!ai) return { true, "AI OFF", "" };                                      // server fell back to its rule
+  return { true, cloud == V_WARN ? "WARN" : "SAFE", "" };
 }
 
-void startCheck() {
-  CheckReq r = { ++reqId, "cup" };
-  tCheck = millis(); hits = 0; hist = 0; st = CHECKING;
-  if (xQueueSend(checkQueue, &r, 0) != pdTRUE) tCheck -= CHECK_WAIT_MS;   // queue full -> decide now
-  Serial.printf("CHECKING (cup) req=%lu\n", (unsigned long)reqId);
-}
-
-// CHECKING: returns true when the state changed (answer arrived or waited too long)
-bool checkFinished() {
-  portENTER_CRITICAL(&mux);
-  bool got = sh.doneId == reqId, ok = sh.doneOk;
-  portEXIT_CRITICAL(&mux);
-  bool timeout = millis() - tCheck >= CHECK_WAIT_MS;
-  if (!got && !timeout) return false;
-
-  bool fresh = got && ok;
-  Decision d = decide(millis(), !fresh);
-  waterSafe = d.safe; safeLabel = d.label;
-  Serial.printf("CHECK %s -> %s (%s)\n", fresh ? "answer" : (got ? "failed" : "timeout"),
-                d.safe ? "OPEN" : "NO WATER", d.label);
+// cup placed in WAIT_CUP: open if the last sample says so, otherwise show why and wait for the cup to go
+void cupPlaced() {
+  Decision d = decide(millis());
+  waterSafe = d.safe; safeLabel = d.label; noWhy = d.why;
   if (d.safe) {
     s.write(OPEN_DEG); tMove = tOpen = millis(); hits = 0; hist = 0; st = OPEN;
-    Serial.println("OPEN");
+    Serial.printf("CUP -> OPEN (%s)\n", d.label);
   } else {
-    hits = 0; hist = 0; st = WAIT_REMOVE;                       // tap stays closed
+    hits = 0; hist = 0; st = WAIT_REMOVE; removeNote = d.why;
+    Serial.printf("CUP -> NO WATER: %s\n", d.why);
   }
+}
+
+// WAIT_CUP, no cup: start the requested sample unless the lid is open (it would spoil the sample)
+void maybeStartSampling() {
+  portENTER_CRITICAL(&mux);
+  uint32_t id = sh.sampleReqId, epoch = sh.lidEpoch; const char* trig = sh.sampleTrig; bool lid = sh.lidOpen;
+  portEXIT_CRITICAL(&mux);
+  if (id == sentReqId || lid) return;
+  curReqId = id; curTrig = trig; curEpoch = epoch;
+  s.write(OPEN_DEG); tMove = tPhase = millis(); samplePhase = 0; hits = 0; hist = 0; st = SAMPLING;
+  Serial.printf("SAMPLING (%s) req=%lu: tap open %lu ms\n", trig, (unsigned long)id, (unsigned long)SAMPLE_OPEN_MS);
+}
+
+// settle time is over: pick the sample and hand it to cloudTask
+void finishSample() {
+  portENTER_CRITICAL(&mux);
+  float tds = sh.tdsPpm, turb = sh.turbMv; uint32_t at = sh.tdsAt;
+  portEXIT_CRITICAL(&mux);
+  bool ok = at && (int32_t)(at - servoClosedAt) >= 0 && !isnan(tds);   // received AFTER the tap closed
+  if (!ok) { tds = NAN; turb = NAN; }
+  bool fake = !isnan(fakeTds);
+  if (fake) { tds = fakeTds; ok = true; fakeTds = NAN; }
+
+  CheckReq r = { curReqId, curTrig, tds, turb, curEpoch, ok };
+  hits = 0; hist = 0;
+  if (xQueueSend(checkQueue, &r, 0) != pdTRUE) {          // should not happen; request stays -> sample again
+    st = WAIT_CUP;
+    Serial.println("SAMPLE lost (check queue full) -> will sample again");
+    return;
+  }
+  sentReqId = curReqId; tCheck = millis(); st = CHECKING;
+  if (ok) Serial.printf("SAMPLE tds=%.1f ppm turb=%.0f mV%s -> CHECKING\n", tds, turb, fake ? " (fake)" : "");
+  else    Serial.println("SAMPLE FAILED: no Node1 value after the tap closed");
+}
+
+// SAMPLING timers. Returns true when the state changed to CHECKING.
+bool samplingTick() {
+  uint32_t now = millis();
+  if (samplePhase == 0 && now - tPhase >= SAMPLE_OPEN_MS) {
+    s.write(CLOSE_DEG); tMove = tPhase = servoClosedAt = now; samplePhase = 1;
+    Serial.printf("SAMPLING: tap closed, settle %lu ms\n", (unsigned long)SAMPLE_SETTLE_MS);
+  } else if (samplePhase == 1 && now - tPhase >= SAMPLE_SETTLE_MS) {
+    finishSample();
+    return true;
+  }
+  return false;
+}
+
+// CHECKING: back to WAIT_CUP when cloudTask has stored the result (or after CHECK_WAIT_MS — it may still arrive)
+bool checkingTick() {
+  portENTER_CRITICAL(&mux); bool got = sh.doneId == curReqId; portEXIT_CRITICAL(&mux);
+  bool timeout = millis() - tCheck >= CHECK_WAIT_MS;
+  if (!got && !timeout) return false;
+  hits = 0; hist = 0; st = WAIT_CUP;
+  Decision d = decide(millis());
+  waterSafe = d.safe; safeLabel = d.label; noWhy = d.why;
+  Serial.printf("CHECK %s -> %s (%s)\n", got ? "done" : "still waiting (timeout)", d.safe ? "water OK" : d.why, d.label);
   return true;
 }
 
@@ -221,13 +289,17 @@ void updateOled() {
   oled.printf("Temp: %.1f C\n", tempC);
   oled.printf("Cup : %.1f cm\n", lastCm);
   if (st == OPEN) oled.printf("Close in %lus", (TIMEOUT_MS - (millis() - tOpen)) / 1000 + 1);
+  else if (st == SAMPLING) oled.print(samplePhase == 0 ? "Taking sample..." : "Measuring...");
   else if (st == CHECKING) oled.print("Checking...");
-  else if (st == WAIT_CUP && !waterSafe) oled.print("No water: not safe");
+  else if (st == WAIT_REMOVE && removeNote[0]) oled.printf("No water: %s", removeNote);
+  else if (st == WAIT_CUP && !waterSafe) oled.printf("No water: %s", noWhy);
   oled.display();
 }
 
 // Node1 over UART2: byte-by-byte state machine. Only reads what is already buffered -> never waits.
 //   WAIT_AA -> WAIT_55 -> PAYLOAD (40 bytes) -> CHECKSUM -> back to WAIT_AA
+// A Node1 reading also updates sh right here with the ARRIVAL time: SAMPLING must know whether the value
+// came after the tap closed, and this keeps working when Wi-Fi is down (cloudTask then holds the queue).
 void uartPoll() {
   enum { WAIT_AA, WAIT_55, PAYLOAD, CHECKSUM };
   static uint8_t state = WAIT_AA, buf[sizeof(NodeMsg)], x = 0;
@@ -256,6 +328,12 @@ void uartPoll() {
         RxItem it = {};
         memcpy(&it.msg, buf, sizeof(NodeMsg));
         if (!msgValid(it.msg)) { countUp(rejected); break; }
+        if (it.msg.node_id == 1 && it.msg.type == MSG_READING) {
+          portENTER_CRITICAL(&mux);
+          if (!isnan(it.msg.tds_ppm)) { sh.tdsPpm = it.msg.tds_ppm; sh.tdsAt = millis(); }
+          if (it.msg.turb_mv != NO_MV) sh.turbMv = it.msg.turb_mv;
+          portEXIT_CRITICAL(&mux);
+        }
         it.viaUart = true;
         if (xQueueSend(rxQueue, &it, 0) != pdTRUE) countUp(dropped);
         break;
@@ -265,18 +343,16 @@ void uartPoll() {
 }
 
 #if TEST_MODE
+void testRequest() { portENTER_CRITICAL(&mux); sh.testReq = true; portEXIT_CRITICAL(&mux); }
+
 void handleCommand(char *cmd) {
-  if (!strncmp(cmd, "tds ", 4)) {                 // fake Node1 reading (not uploaded)
-    RxItem it = {};
-    nodeMsgInit(&it.msg, 1, MSG_READING, 0, 0, millis());
-    it.msg.tds_ppm = atof(cmd + 4);
-    it.fake = true;
-    xQueueSend(rxQueue, &it, 0);
-    Serial.printf("[TEST] fake TDS %.1f ppm\n", it.msg.tds_ppm);
-  } else if (!strcmp(cmd, "check")) {             // force a check now
-    CheckReq r = { 0, "periodic" };
-    xQueueSend(checkQueue, &r, 0);
-    Serial.println("[TEST] check requested");
+  if (!strncmp(cmd, "tds ", 4)) {                 // fake TDS for the next sample (one shot) + sample now
+    fakeTds = atof(cmd + 4);
+    testRequest();
+    Serial.printf("[TEST] next sample uses fake TDS %.1f ppm -> sample+check requested\n", fakeTds);
+  } else if (!strcmp(cmd, "check")) {             // force a sample + check now
+    testRequest();
+    Serial.println("[TEST] sample+check requested");
   } else if (!strcmp(cmd, "cup")) {               // pretend a cup is under the tap
     simCupUntil = millis() + SIM_CUP_MS;
     Serial.printf("[TEST] simulated cup for %d s\n", SIM_CUP_MS / 1000);
@@ -307,11 +383,31 @@ String checkUrl;                      // API_URL with /api/ingest -> /api/check
 uint32_t bootOf[9] = {0}, lastSeq[9] = {0}, received[9] = {0}, lost[9] = {0};
 uint32_t postOk = 0, postFail = 0, checkOk = 0, checkFail = 0;
 
-float lastCheckedTds = NAN, lastCheckedTurb = NAN;   // values sent in the last successful check
-uint32_t lastCheckAttempt = 0, lastDeltaCheck = 0, lastLidOpenS = 0;
-bool bootChecked = false, haveLid = false;
-uint32_t lastLidCheck = 0; bool lidChecked = false;  // cooldown for "lid_closed" (lidChecked: first one after boot always passes)
-const char* pendingTrigger = nullptr;                // delta / lid_closed
+float lastCheckedTds = NAN, lastCheckedTurb = NAN;   // sample sent in the last successful check (-> d_tds, d_turb)
+float lastSampleTds = NAN, lastSampleTurb = NAN;     // last good sample (lid_open check re-sends it)
+
+// sampling rounds (one at a time): request -> loop samples -> CheckReq -> finishRound
+uint32_t nextReqId = 0;
+bool roundBusy = false, bootRequested = false;
+const char* roundTrig = ""; float roundLidS = NAN;
+uint32_t lastRoundEnd = 0; bool lastRoundFailed = false;
+const char* retryTrig = "periodic"; float retryLidS = NAN;
+
+// lid (Node2)
+uint32_t lidOpenAt = 0;               // millis() when the lid opened, 0 = closed
+bool lidCleared = false;              // open >= LID_MIN_OPEN_S -> result cleared
+bool lidLongFired = false;            // "lid_open" check already sent for this opening
+bool lidDirty = false;                // lid closed (or spoiled a sample) while a round was busy -> one more round
+uint32_t lidLongS = 0;                // > 0 = "lid_open" check pending with this many seconds
+float lastLidOpenS = NAN;
+
+#if 0
+// Trigger "delta" (|ΔTDS| > 50 ppm since the last check) is OFF: the measuring chamber drains dry between
+// samples, so live Node1 TDS outside a sample is air / leftover drops and a jump means nothing.
+// d_tds / d_turb are still sent: they compare this sample with the previous sample.
+const float    TDS_DELTA        = 50.0;
+const uint32_t DELTA_MIN_GAP_MS = 20000;
+#endif
 
 // ESP-NOW receive callback — runs in the WiFi task. Validate, copy, enqueue. Never block.
 void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
@@ -389,20 +485,15 @@ bool jsonStr(const String &s, const char *key, char *out, size_t cap) {
   return true;
 }
 
-// POST /api/check with the latest values. Updates sh on success. Returns true on a valid answer.
-bool doCheck(const char *trigger) {
+// POST /api/check with the given sample. Returns true on a valid answer (*verdict, *ai filled in).
+// Does NOT touch sh — the caller decides whether the answer may be used to dispense.
+bool doCheck(const char *trigger, float tds, float turb, float lidS, int8_t *verdict, bool *ai) {
   uint32_t now = millis();
-  lastCheckAttempt = now;
-  portENTER_CRITICAL(&mux);
-  float tds = (sh.tdsAt && now - sh.tdsAt < TDS_STALE_MS) ? sh.tdsPpm : NAN;
-  float turb = (sh.tdsAt && now - sh.tdsAt < TDS_STALE_MS) ? sh.turbMv : NAN;
-  float temp = sh.tempC;
-  portEXIT_CRITICAL(&mux);
+  portENTER_CRITICAL(&mux); float temp = sh.tempC; portEXIT_CRITICAL(&mux);
 
   char a[16], b[16], c[16], d[16], e[16], f[16];
   float dTds  = (!isnan(tds)  && !isnan(lastCheckedTds))  ? tds  - lastCheckedTds  : NAN;
   float dTurb = (!isnan(turb) && !isnan(lastCheckedTurb)) ? turb - lastCheckedTurb : NAN;
-  float lidS  = (haveLid && !strcmp(trigger, "lid_closed")) ? (float)lastLidOpenS : NAN;
   char body[320];
   int len = snprintf(body, sizeof(body),
     "{\"node_id\":1,\"tds_ppm\":%s,\"turbidity\":%s,\"temp_c\":%s,\"d_tds\":%s,\"d_turb\":%s,"
@@ -421,33 +512,108 @@ bool doCheck(const char *trigger) {
       jsonStr(resp, "reason", reason, sizeof(reason));
       int8_t v = !strcmp(status, "safe") ? V_SAFE : !strcmp(status, "warning") ? V_WARN
                : !strcmp(status, "unsafe") ? V_UNSAFE : V_NONE;
-      if (v != V_NONE) {
-        ok = true;
-        portENTER_CRITICAL(&mux);
-        sh.cloud = v; sh.cloudAi = !strcmp(source, "ai"); sh.cloudAt = millis(); sh.lastCheckFailed = false;
-        portEXIT_CRITICAL(&mux);
-        lastCheckedTds = tds; lastCheckedTurb = turb;
-      }
+      if (v != V_NONE) { ok = true; *verdict = v; *ai = !strcmp(source, "ai"); }
     }
   }
-  if (!ok) { portENTER_CRITICAL(&mux); sh.lastCheckFailed = true; portEXIT_CRITICAL(&mux); }
   ok ? checkOk++ : checkFail++;
-  Serial.printf("[CHECK] trigger=%s tds=%s -> HTTP %d %s %s (%lu ms) %s\n", trigger, a, code,
+  Serial.printf("[CHECK] trigger=%s tds=%s lid_open_s=%s -> HTTP %d %s %s (%lu ms) %s\n", trigger, a, f, code,
                 ok ? status : "FAILED", ok ? source : "", (unsigned long)(millis() - now), reason);
   return ok;
 }
 
-void publishDone(uint32_t id, bool ok) {
-  if (!id) return;
-  portENTER_CRITICAL(&mux); sh.doneId = id; sh.doneOk = ok; portEXIT_CRITICAL(&mux);
+void publishDone(uint32_t id) {
+  portENTER_CRITICAL(&mux); sh.doneId = id; portEXIT_CRITICAL(&mux);
 }
 
-// one RxItem: stats, latest values, triggers; append to the ingest batch unless fake
+// ask the loop for a sample (one round at a time; the caller checks roundBusy)
+void requestSample(const char *trig, float lidS) {
+  roundBusy = true; roundTrig = trig; roundLidS = lidS;
+  portENTER_CRITICAL(&mux); sh.sampleTrig = trig; sh.sampleReqId = ++nextReqId; portEXIT_CRITICAL(&mux);
+  Serial.printf("[SAMPLE] requested trigger=%s req=%lu\n", trig, (unsigned long)nextReqId);
+}
+
+// the loop sent the sample of the current round -> /api/check -> store the result (unless the lid spoiled it)
+void finishRound(const CheckReq &r) {
+  portENTER_CRITICAL(&mux); bool spoiled = sh.lidEpoch != r.epoch; portEXIT_CRITICAL(&mux);
+  bool failed = !r.sampleOk;
+
+  if (!r.sampleOk) {
+    Serial.printf("[SAMPLE] failed (no Node1 value after the tap closed) -> retry in %lu s\n",
+                  (unsigned long)(CHECK_RETRY_MS / 1000));
+  } else if (!spoiled) {
+    lastSampleTds = r.tds; lastSampleTurb = r.turb;
+    int8_t v = V_NONE; bool ai = false;
+    bool ok = doCheck(r.trigger, r.tds, r.turb, roundLidS, &v, &ai);   // Wi-Fi down -> fails at once
+    if (ok) { lastCheckedTds = r.tds; lastCheckedTurb = r.turb; }
+    portENTER_CRITICAL(&mux);
+    spoiled = sh.lidEpoch != r.epoch;                                  // lid may have opened during the POST
+    if (!spoiled) {
+      sh.resultValid = true; sh.sampleTds = r.tds; sh.sampleTurb = r.turb; sh.sampleAt = millis();
+      sh.cloud = ok ? v : V_NONE; sh.cloudAi = ok && ai;
+    }
+    portEXIT_CRITICAL(&mux);
+    failed = !ok;                                                      // cloud failed -> local rule, retry sooner
+  }
+
+  if (spoiled) {
+    Serial.println("[SAMPLE] discarded: lid was open >= 2 s during this round -> new sample once the lid is closed");
+    lidDirty = true;
+  } else if (r.sampleOk) {
+    lidDirty = false;               // this sample was taken with the lid closed -> it already covers the lid close
+  }
+  lastRoundFailed = failed;
+  if (failed) { retryTrig = r.trigger; retryLidS = roundLidS; }
+  roundBusy = false; lastRoundEnd = millis();
+  publishDone(r.id);
+}
+
+// lid closed (event, or a reading when the close event was lost)
+void lidClosed(uint32_t openS) {
+  bool wasCleared = lidCleared;
+  lidOpenAt = 0; lidCleared = false; lidLongFired = false; lidLongS = 0;
+  portENTER_CRITICAL(&mux); sh.lidOpen = false; sh.lidBlocked = false; portEXIT_CRITICAL(&mux);
+  if (openS < LID_MIN_OPEN_S && !wasCleared) {
+    Serial.printf("[LID] closed after %lus < %lus (bounce) -> ignored\n", (unsigned long)openS, (unsigned long)LID_MIN_OPEN_S);
+    return;
+  }
+  lastLidOpenS = openS;
+  if (roundBusy) {
+    lidDirty = true;
+    Serial.printf("[LID] closed after %lus, round busy -> one more sample after it\n", (unsigned long)openS);
+  } else {
+    lidDirty = false;
+    Serial.printf("[LID] closed after %lus -> sample + check\n", (unsigned long)openS);
+    requestSample("lid_closed", openS);
+  }
+}
+
+void lidOpened(uint32_t now) {
+  lidOpenAt = now ? now : 1; lidCleared = false; lidLongFired = false; lidLongS = 0;
+  portENTER_CRITICAL(&mux); sh.lidOpen = true; portEXIT_CRITICAL(&mux);
+  Serial.println("[LID] open");
+}
+
+// lid timers, every cloudTask pass: open >= 2 s -> clear the result · open >= 60 s -> "lid_open" check
+void lidTick(uint32_t now) {
+  if (!lidOpenAt) return;
+  uint32_t openMs = now - lidOpenAt;
+  if (!lidCleared && openMs >= LID_MIN_OPEN_S * 1000) {
+    lidCleared = true;
+    portENTER_CRITICAL(&mux); sh.resultValid = false; sh.lidBlocked = true; sh.lidEpoch++; portEXIT_CRITICAL(&mux);
+    Serial.println("[LID] open >= 2 s -> last result cleared (no water until closed + new sample)");
+  }
+  if (!lidLongFired && openMs >= LID_LONG_OPEN_S * 1000) {
+    lidLongFired = true; lidLongS = openMs / 1000;
+    Serial.printf("[LID] open too long: %lus\n", (unsigned long)lidLongS);
+  }
+}
+
+// one RxItem: stats, lid tracking; append to the ingest batch
 void handleRx(const RxItem &it, char *body, size_t cap, size_t &len, int &nBatch) {
   const NodeMsg &m = it.msg;
   uint32_t now = millis();
 
-  if (!it.fake && m.node_id <= 8) {               // packet delivery stats per (node, boot)
+  if (m.node_id <= 8) {                           // packet delivery stats per (node, boot)
     uint8_t id = m.node_id;
     if (bootOf[id] != m.boot_id || received[id] == 0) { bootOf[id] = m.boot_id; received[id] = lost[id] = 0; }
     else if (m.seq > lastSeq[id] + 1) lost[id] += m.seq - lastSeq[id] - 1;
@@ -455,37 +621,30 @@ void handleRx(const RxItem &it, char *body, size_t cap, size_t &len, int &nBatch
     received[id]++;
   }
 
-  if (m.node_id == 1 && m.type == MSG_READING) {
+  if (m.node_id == 1 && m.type == MSG_READING && !it.viaUart) {   // Node1 over ESP-NOW (UART: done in uartPoll)
     portENTER_CRITICAL(&mux);
     if (!isnan(m.tds_ppm)) { sh.tdsPpm = m.tds_ppm; sh.tdsAt = now; }
     if (m.turb_mv != NO_MV) sh.turbMv = m.turb_mv;
     portEXIT_CRITICAL(&mux);
-    if (!isnan(m.tds_ppm) && !isnan(lastCheckedTds) && fabsf(m.tds_ppm - lastCheckedTds) > TDS_DELTA &&
-        now - lastDeltaCheck > DELTA_MIN_GAP_MS) {
-      pendingTrigger = "delta"; lastDeltaCheck = now;
-    }
   }
-  if (m.node_id == 2 && m.type == MSG_LID_EVENT && !(m.flags & FLAG_LID_OPEN)) {
-    if (m.lid_open_s < LID_MIN_OPEN_S) {
-      Serial.printf("[LID] skip lid_closed: open %lus < %lus\n",
-                    (unsigned long)m.lid_open_s, (unsigned long)LID_MIN_OPEN_S);
-    } else if (lidChecked && now - lastLidCheck < LID_CHECK_GAP_MS) {
-      Serial.printf("[LID] skip lid_closed: cooldown, %lus left\n",
-                    (unsigned long)((LID_CHECK_GAP_MS - (now - lastLidCheck)) / 1000));
-    } else {
-      haveLid = true; lastLidOpenS = m.lid_open_s;
-      pendingTrigger = "lid_closed";              // TODO: self-test dispense when Node2 arrives
-      lastLidCheck = now; lidChecked = true;
+  if (m.node_id == 2) {
+    bool open = m.flags & FLAG_LID_OPEN;
+    if (m.type == MSG_LID_EVENT) {
+      if (open) lidOpened(now);
+      else lidClosed(m.lid_open_s);
+    } else if (open && !lidOpenAt) {              // missed the open event
+      lidOpened(now);
+    } else if (!open && lidOpenAt) {              // missed the close event
+      lidClosed((now - lidOpenAt) / 1000);
     }
   }
 
   char r[8];                                      // UART has no RSSI -> "-" in the log, null in JSON
   if (it.viaUart) snprintf(r, sizeof(r), "-"); else snprintf(r, sizeof(r), "%d", it.rssi);
-  Serial.printf("[RX] node=%u type=%u boot=%08lX seq=%lu TDS=%.1f ppm turb=%u mV lux=%.1f lid=%u/%lus RSSI=%s via=%s%s\n",
+  Serial.printf("[RX] node=%u type=%u boot=%08lX seq=%lu TDS=%.1f ppm turb=%u mV lux=%.1f lid=%u/%lus RSSI=%s via=%s\n",
                 m.node_id, m.type, (unsigned long)m.boot_id, (unsigned long)m.seq, m.tds_ppm,
                 m.turb_mv, m.lux, m.flags & FLAG_LID_OPEN, (unsigned long)m.lid_open_s, r,
-                it.viaUart ? "uart" : "espnow", it.fake ? " (fake)" : "");
-  if (it.fake) return;
+                it.viaUart ? "uart" : "espnow");
   if (it.viaUart) snprintf(r, sizeof(r), "null");
   else snprintf(r, sizeof(r), "%d", constrain(it.rssi, -127, 0));
 
@@ -510,13 +669,29 @@ void handleRx(const RxItem &it, char *body, size_t cap, size_t &len, int &nBatch
   nBatch++;
 }
 
+// what should be sampled next? (only when no round is busy)
+void scheduleRound(uint32_t now, bool wifi) {
+  if (roundBusy) return;
+  portENTER_CRITICAL(&mux); bool test = sh.testReq; sh.testReq = false; portEXIT_CRITICAL(&mux);
+  if (test) { requestSample("periodic", NAN); return; }              // TEST_MODE "check" / "tds"
+  if (!bootRequested) {
+    if (wifi && now >= BOOT_DELAY_MS) { bootRequested = true; requestSample("boot", NAN); }
+    return;
+  }
+  if (lidDirty && !lidOpenAt) { lidDirty = false; requestSample("lid_closed", lastLidOpenS); return; }
+  if (now - lastRoundEnd >= (lastRoundFailed ? CHECK_RETRY_MS : CHECK_INTERVAL_MS)) {
+    if (lastRoundFailed) requestSample(retryTrig, retryLidS);
+    else requestSample("periodic", NAN);
+  }
+}
+
 void cloudTask(void *) {
   connectWiFi();
   WiFi.setSleep(false);                           // modem sleep would make ESP-NOW miss packets
   tls.setCACert(ROOT_CA);                         // verify the server certificate (no setInsecure)
   tls.setHandshakeTimeout(15);
   if (esp_now_init() != ESP_OK) {
-    Serial.println("ESP-NOW init FAILED — no node data; tap stays on the local rule (closed)");
+    Serial.println("ESP-NOW init FAILED — no Node2 data (Node1 over UART still works)");
   } else {
     esp_now_register_recv_cb(onRecv);
   }
@@ -528,6 +703,7 @@ void cloudTask(void *) {
   uint32_t lastStats = 0;
   for (;;) {
     uint32_t now = millis();
+    bool wifi = WiFi.status() == WL_CONNECTED;
     if (now - lastStats > STATS_EVERY_MS) {
       lastStats = now;
       Serial.printf("[STATS] node1 rx=%lu lost=%lu · node2 rx=%lu lost=%lu · dropped=%lu rejected=%lu uart_bad=%lu · "
@@ -538,36 +714,31 @@ void cloudTask(void *) {
                     (unsigned long)checkFail, WiFi.channel(), (unsigned long)ESP.getFreeHeap());
     }
 
+    // 1) the loop finished a sample -> check it (works offline too: result = local rule)
     CheckReq r;
-    if (WiFi.status() != WL_CONNECTED) {          // keep node data queued; answer check requests at once
-      while (xQueueReceive(checkQueue, &r, 0) == pdTRUE) publishDone(r.id, false);
-      vTaskDelay(pdMS_TO_TICKS(200));
+    if (xQueueReceive(checkQueue, &r, 0) == pdTRUE) { finishRound(r); continue; }
+
+    // 2) lid timers, then maybe start the next round
+    lidTick(now);
+    scheduleRound(now, wifi);
+
+    // 3) lid open too long -> "lid_open" check with the last sample (log/alert only, never re-enables water)
+    if (lidLongS && wifi) {
+      int8_t v; bool ai;
+      doCheck("lid_open", lastSampleTds, lastSampleTurb, (float)lidLongS, &v, &ai);
+      lidLongS = 0;
       continue;
     }
 
-    // 1) the loop is waiting (cup) -> highest priority
-    if (xQueueReceive(checkQueue, &r, 0) == pdTRUE) { publishDone(r.id, doCheck(r.trigger)); continue; }
+    if (!wifi) { vTaskDelay(pdMS_TO_TICKS(200)); continue; }   // keep node data queued
 
-    // 2) our own triggers: boot -> delta / lid_closed -> periodic (or retry after a failure)
-    const char *trig = nullptr;
-    portENTER_CRITICAL(&mux); bool haveTds = sh.tdsAt != 0, failed = sh.lastCheckFailed; portEXIT_CRITICAL(&mux);
-    if (!bootChecked) {
-      if (haveTds || now > BOOT_WAIT_TDS_MS) { trig = "boot"; bootChecked = true; }
-    } else if (pendingTrigger) {
-      trig = pendingTrigger; pendingTrigger = nullptr;
-    } else if (now - lastCheckAttempt >= (failed ? CHECK_RETRY_MS : CHECK_INTERVAL_MS)) {
-      trig = "periodic";
-    }
-    if (trig) { doCheck(trig); continue; }
-
-    // 3) node data -> one batched POST /api/ingest
+    // 4) node data -> one batched POST /api/ingest
     RxItem it;
     if (xQueueReceive(rxQueue, &it, pdMS_TO_TICKS(50)) != pdTRUE) continue;
     size_t len = 0; int n = 0;
     body[len++] = '[';
     handleRx(it, body, sizeof(body) - 1, len, n);
     while (n < BATCH_MAX && xQueueReceive(rxQueue, &it, 0) == pdTRUE) handleRx(it, body, sizeof(body) - 1, len, n);
-    if (n == 0) continue;                         // only fake (TEST_MODE) items
     body[len++] = ']';
     body[len] = '\0';
     uint32_t t0 = millis();
@@ -603,14 +774,14 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   printMac();                                     // also printed again with the channel once WiFi is up
-  Serial.printf("DEMO_MODE=%d (check every %lu s) TEST_MODE=%d · NodeMsg v%d (%u bytes)\n",
-                DEMO_MODE, (unsigned long)(CHECK_INTERVAL_MS / 1000), TEST_MODE, NODE_MSG_VERSION,
-                (unsigned)sizeof(NodeMsg));
+  Serial.printf("DEMO_MODE=%d (sample+check every %lu s, result valid %lu s) TEST_MODE=%d · NodeMsg v%d (%u bytes)\n",
+                DEMO_MODE, (unsigned long)(CHECK_INTERVAL_MS / 1000), (unsigned long)(RESULT_MAX_AGE_MS / 1000),
+                TEST_MODE, NODE_MSG_VERSION, (unsigned)sizeof(NodeMsg));
   xTaskCreatePinnedToCore(cloudTask, "cloud", 12288, nullptr, 1, nullptr, 0);   // network on core 0
 }
 
 void loop() {
-  uartPoll();                                     // Node1 frames -> rxQueue (non-blocking)
+  uartPoll();                                     // Node1 frames -> sh + rxQueue (non-blocking)
   updateTemp();
 #if TEST_MODE
   testCommands();
@@ -618,9 +789,10 @@ void loop() {
   updateOled();
 
   if (millis() - tRead < 60) return; tRead = millis();
-  if (st != CHECKING) { Decision d = decide(tRead, false); waterSafe = d.safe; safeLabel = d.label; }
-  if (st == OPEN && millis() - tOpen >= TIMEOUT_MS) { closeTap(WAIT_REMOVE, "timeout 8s"); return; }
-  if (st == CHECKING && checkFinished()) return;
+  if (st != CHECKING) { Decision dd = decide(tRead); waterSafe = dd.safe; safeLabel = dd.label; noWhy = dd.why; }
+  if (st == OPEN && millis() - tOpen >= TIMEOUT_MS) { removeNote = ""; closeTap(WAIT_REMOVE, "timeout 8s"); return; }
+  if (st == SAMPLING && samplingTick()) return;
+  if (st == CHECKING && checkingTick()) return;
 
   float d = readDist(); if (d < 0) return;
   lastCm = d;
@@ -631,11 +803,16 @@ void loop() {
   switch (st) {
     case WAIT_CUP:
       hits = (d < OPEN_CM) ? hits + 1 : 0;
-      if (hits >= NEED_OPEN) startCheck();          // was: open right away if waterSafe
+      if (hits >= NEED_OPEN) cupPlaced();             // no network call: last sample result decides
+      else if (hits == 0 && far) maybeStartSampling();
       break;
-    case CHECKING:                                  // cup removed while waiting -> cancel
-      hist = ((hist << 1) | far) & 0x3FF;
-      if (__builtin_popcount(hist) >= 7) { hits = 0; hist = 0; st = WAIT_CUP; Serial.println("CHECK cancelled (cup removed)"); }
+    case SAMPLING:                                    // cup under the open tap -> close now, cancel the sample
+      if (samplePhase == 0) {
+        hits = (d < OPEN_CM) ? hits + 1 : 0;
+        if (hits >= NEED_OPEN) { removeNote = "sampling"; closeTap(WAIT_REMOVE, "cup while sampling -> sample cancelled"); }
+      }
+      break;
+    case CHECKING:                                    // tap is closed; a cup waits for the result in WAIT_CUP
       break;
     case OPEN:
       hist = ((hist << 1) | far) & 0x3FF;
