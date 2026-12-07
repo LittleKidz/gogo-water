@@ -373,23 +373,27 @@ npm run dev          # http://localhost:3000
 
 ### ข้อมูลที่ dashboard ใช้
 - อ่าน `readings` + `checks` ด้วย publishable key · subscribe realtime `INSERT` ของทั้งสองตาราง
-- ตอนนี้ (`hooks/useDashboardData.ts`): โหลด `readings` ล่าสุด 300 แถว + subscribe `readings` · กราฟ TDS ใช้ RPC `readings_bucketed` (กรอง node 1 แล้ว)
+- `hooks/useDashboardData.ts` ดึง**แยกตาม node** (กัน Node2 ที่ส่งบ่อยดันแถวของ Node1 หลุด): Node1 300 แถว · Node2 100 แถว · แถวล่าสุดที่มี `temp_c` · `checks` 20 แถว
+  - realtime: `readings` INSERT (แยกเก็บตาม `node_id`) + `checks` INSERT → การ์ดผลตรวจเปลี่ยนเองไม่ต้องรีเฟรช
+  - กราฟ TDS ใช้ RPC `readings_bucketed` (node 1)
+- **TDS / ความขุ่นบนการ์ด = ค่าของน้ำตัวอย่าง** จาก `checks` แถวล่าสุด ไม่ใช่ `readings` (ห้องวัดแห้งระหว่างรอบ → ค่าใน `readings` มีความหมายแค่ตอนเก็บตัวอย่าง)
+- หน้าเดียว ไม่มี sidebar · ไม่มีค่า → แสดง "ไม่มีข้อมูล"
 
-### ต้องกรอง `node_id` ที่ไหน
+### การ์ดแต่ละใบใช้ข้อมูลอะไร
 | การ์ด/กราฟ | ใช้ข้อมูล | กรอง |
 |---|---|---|
-| TDS card, sparkline, กราฟ TDS | `readings.tds_ppm` | `node_id = 1` และ `tds_ppm` ไม่ null (กรองอยู่แล้ว) |
-| Turbidity card | `readings.turb_mv` | `node_id = 1` และ `turb_mv` ไม่ null |
-| Water temp card | `readings.temp_c` | ทุก node (Gateway ใส่ให้) และ `temp_c` ไม่ null |
-| ฝา + แสง | `readings.lid_open`, `lux`, `lid_open_s` | `node_id = 2` |
-| Water status | `checks` แถวล่าสุด: `status`, `reason`, `source` (`ai` → "AI", `rule_only` → "ตามเกณฑ์") | — |
-| Device panel: Node1 / Node2 online | `received_at` ล่าสุดของ node นั้น (< 30 วิ = online) | แยกตาม `node_id` |
-| Device panel: Gateway online | แถวล่าสุดของทุก node | — |
+| สถานะน้ำ | `checks` แถวล่าสุด: `status`, `reason`, `source` (`ai` → "AI", `rule_only` → "ตามเกณฑ์"), `trigger` (ภาษาไทย), อายุผล (นับจาก `created_at`) | — |
+| TDS card (ตัวเลข) | `checks.tds_ppm` แถวล่าสุด | — |
+| TDS sparkline, กราฟ TDS | `readings.tds_ppm` | `node_id = 1` และ `tds_ppm` ไม่ null |
+| ความขุ่น | `checks.turbidity` แถวล่าสุด — **mV สัมพัทธ์** (ยังไม่ได้ปรับเทียบเป็น NTU) | — |
+| อุณหภูมิน้ำ | `readings.temp_c` ล่าสุด | ทุก node (Gateway ใส่ให้) และ `temp_c` ไม่ null |
+| ฝาถัง · แสง | `readings.lid_open`, `lux` ล่าสุด · `lid_open_s` ของ `lid_event` ปิดฝาล่าสุด | `node_id = 2` |
+| อุปกรณ์: online | `received_at` ล่าสุดของ node นั้น (< 30 วิ = online) · Gateway = แถวล่าสุดของทุก node | แยกตาม `node_id` |
+| อุปกรณ์: RSSI | `readings.rssi` · Node1 = `null` → "UART (สาย)" | แยกตาม `node_id` |
+| PDR (`packetDelivery`) | `seq` นับแยกกลุ่มตาม **(`node_id`, `boot_id`)** (seq เริ่มใหม่ทุกบูต) · แถวเก่าไม่มี `boot_id` → seq ลด = บูตใหม่ | ต่อ node + รวม Node1 + Node2 |
+| เหตุการณ์ล่าสุด | ผลตรวจจาก `checks` · ฝาเปิด/ปิดจาก `lid_event` · Node1 กลับมาออนไลน์ / รีบูต (`boot_id` เปลี่ยน) | — |
 
-**ต้องแก้ (รู้แล้วว่ายังไม่รองรับ):**
-1. การโหลด 300 แถวล่าสุดรวมทุก node → พอ Node2 ส่งบ่อย แถวของ Node1 จะเหลือน้อย → ดึงแยกตาม node (`.eq("node_id", 1)`)
-2. PDR (`packetDelivery`) คิดจาก `seq` อย่างเดียว → ต้องแยกตาม `boot_id` (seq เริ่มใหม่ทุกบูต)
-3. การ์ด Turbidity / Water temp / ฝา+แสง / Water status ยังเป็น "รอเชื่อม" → ต่อกับคอลัมน์ใหม่ได้แล้ว
+✅ ทำแล้ว (2026-12-07, ativitch): ดึงแยกตาม node · PDR แยกตาม `boot_id` · การ์ดทุกใบต่อข้อมูลจริง (ไม่มี "รอเชื่อม") · realtime `checks` · ตัดไซด์บาร์เป็นหน้าเดียว
 - ดีไซน์อ้างอิง: `docs/design/dashboard-mockup.dc.html` (โทนกรมท่า + ฟ้า, ฟอนต์ IBM Plex Sans Thai / Space Grotesk)
 
 ### LINE
