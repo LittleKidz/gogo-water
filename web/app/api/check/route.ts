@@ -1,7 +1,12 @@
+import { after } from "next/server";
 import { json, readDeviceJson } from "@/lib/auth";
-import { rank, ruleCheck, validateCheck, worse } from "@/lib/checkValidate";
+import { type CheckInput, rank, ruleCheck, validateCheck, worse } from "@/lib/checkValidate";
 import { askGemini, MAX_REASON } from "@/lib/gemini";
+import { notifyLidOpen, notifyLight, notifyUnsafe } from "@/lib/line";
 import { getAdminClient } from "@/lib/supabase/server";
+
+// Strong light alert threshold — keep equal to the "light_lux > 1000 → warning" rule in the gemini.ts prompt.
+const LIGHT_ALERT_LUX = 1000;
 
 // Node2 (BH1750) light, looked up server-side from `readings` — no firmware change needed.
 // The lid is NOT looked up here: the Gateway tracks it and sends trigger "lid_open" + lid_open_s.
@@ -40,6 +45,60 @@ async function node2Context(): Promise<Node2Context> {
   } catch (e) {
     console.warn("[check] node2 lookup skipped:", e instanceof Error ? e.name : "error");
     return NO_NODE2;
+  }
+}
+
+/**
+ * LINE alerts after a check is stored (runs via after(): never delays or changes the response).
+ * Alert on change only, compared with the previous check of the same node:
+ *   unsafe  → previous not unsafe (or none)
+ *   light   → light_lux crosses LIGHT_ALERT_LUX (previous null or ≤ it)
+ *   lid     → trigger "lid_open" (the Gateway sends it once per lid opening)
+ * Never throws. If the previous check can't be read → treated as none (a repeat alert beats a missed one).
+ */
+async function sendLineAlerts(p: {
+  checkId: number;
+  input: CheckInput;
+  status: string;
+  reason: string;
+  source: string;
+  lightLux: number | null;
+}): Promise<void> {
+  try {
+    let prev: { status: string | null; light_lux: number | null } | null = null;
+    try {
+      const r = await getAdminClient()
+        .from("checks")
+        .select("status, light_lux")
+        .eq("node_id", p.input.node_id)
+        .lt("id", p.checkId)
+        .order("id", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (r.error) console.warn("[check] LINE: previous check lookup failed:", r.error.message);
+      else prev = r.data;
+    } catch (e) {
+      console.warn("[check] LINE: previous check lookup skipped:", e instanceof Error ? e.name : "error");
+    }
+
+    const jobs: Promise<boolean>[] = [];
+    if (p.status === "unsafe" && prev?.status !== "unsafe") {
+      jobs.push(notifyUnsafe({ tds_ppm: p.input.tds_ppm, reason: p.reason, source: p.source, check_id: p.checkId }));
+    }
+    const prevLux = prev?.light_lux ?? null;
+    if (p.lightLux !== null && p.lightLux > LIGHT_ALERT_LUX && (prevLux === null || prevLux <= LIGHT_ALERT_LUX)) {
+      jobs.push(notifyLight({ lux: p.lightLux, check_id: p.checkId }));
+    }
+    if (p.input.trigger === "lid_open" && p.input.lid_open_s !== null) {
+      jobs.push(notifyLidOpen({ seconds: p.input.lid_open_s, check_id: p.checkId }));
+    }
+    if (jobs.length === 0) return;
+
+    const results = await Promise.allSettled(jobs);
+    const sent = results.filter((x) => x.status === "fulfilled" && x.value).length;
+    console.log(`[check] LINE: ${sent}/${jobs.length} sent (check ${p.checkId})`);
+  } catch (e) {
+    console.warn("[check] LINE alerts failed:", e instanceof Error ? e.message : "error");
   }
 }
 
@@ -98,7 +157,14 @@ export async function POST(request: Request) {
       console.error("[check] insert failed:", error?.message);
       return json(500, { ok: false, error: "insert failed" }); // fail closed: gateway uses its local rule
     }
-    return json(200, { status, reason, source, check_id: data.id });
+    const checkId = data.id;
+    // LINE after the response is sent: never slows the Gateway, never turns the 200 into an error
+    try {
+      after(() => sendLineAlerts({ checkId, input, status, reason, source, lightLux: node2.light_lux }));
+    } catch (e) {
+      console.warn("[check] LINE not scheduled:", e instanceof Error ? e.message : "error");
+    }
+    return json(200, { status, reason, source, check_id: checkId });
   } catch (e) {
     console.error("[check] server misconfigured:", e instanceof Error ? e.message : e);
     return json(500, { ok: false, error: "server misconfigured" });
