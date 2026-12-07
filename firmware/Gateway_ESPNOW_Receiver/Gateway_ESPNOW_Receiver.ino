@@ -52,6 +52,8 @@ const uint32_t TDS_STALE_MS      = 60000;              // Node1 value older than
 const uint32_t BOOT_WAIT_TDS_MS  = 15000;              // boot check waits this long for a first TDS
 const uint32_t CHECK_RETRY_MS    = 60000;              // after a failed check, retry sooner than the interval
 const uint32_t DELTA_MIN_GAP_MS  = 20000;              // at most one "delta" check per 20 s
+const uint32_t LID_MIN_OPEN_S    = 2;                  // lid must have been open this long to trigger "lid_closed"
+const uint32_t LID_CHECK_GAP_MS  = 30000;              // at most one "lid_closed" check per 30 s
 const uint32_t HTTP_TIMEOUT_MS   = 10000;
 #define RX_QUEUE_LEN    32
 #define BATCH_MAX       10
@@ -251,6 +253,7 @@ uint32_t postOk = 0, postFail = 0, checkOk = 0, checkFail = 0;
 float lastCheckedTds = NAN, lastCheckedTurb = NAN;   // values sent in the last successful check
 uint32_t lastCheckAttempt = 0, lastDeltaCheck = 0, lastLidOpenS = 0;
 bool bootChecked = false, haveLid = false;
+uint32_t lastLidCheck = 0; bool lidChecked = false;  // cooldown for "lid_closed" (lidChecked: first one after boot always passes)
 const char* pendingTrigger = nullptr;                // delta / lid_closed
 
 // ESP-NOW receive callback — runs in the WiFi task. Validate, copy, enqueue. Never block.
@@ -409,8 +412,17 @@ void handleRx(const RxItem &it, char *body, size_t cap, size_t &len, int &nBatch
     }
   }
   if (m.node_id == 2 && m.type == MSG_LID_EVENT && !(m.flags & FLAG_LID_OPEN)) {
-    haveLid = true; lastLidOpenS = m.lid_open_s;
-    pendingTrigger = "lid_closed";                // TODO: self-test dispense when Node2 arrives
+    if (m.lid_open_s < LID_MIN_OPEN_S) {
+      Serial.printf("[LID] skip lid_closed: open %lus < %lus\n",
+                    (unsigned long)m.lid_open_s, (unsigned long)LID_MIN_OPEN_S);
+    } else if (lidChecked && now - lastLidCheck < LID_CHECK_GAP_MS) {
+      Serial.printf("[LID] skip lid_closed: cooldown, %lus left\n",
+                    (unsigned long)((LID_CHECK_GAP_MS - (now - lastLidCheck)) / 1000));
+    } else {
+      haveLid = true; lastLidOpenS = m.lid_open_s;
+      pendingTrigger = "lid_closed";              // TODO: self-test dispense when Node2 arrives
+      lastLidCheck = now; lidChecked = true;
+    }
   }
 
   Serial.printf("[RX] node=%u type=%u boot=%08lX seq=%lu TDS=%.1f ppm turb=%u mV lux=%.1f lid=%u/%lus RSSI=%d%s\n",
