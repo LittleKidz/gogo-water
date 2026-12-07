@@ -10,7 +10,14 @@ const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const TIMEOUT_MS = 5000;
 export const MAX_REASON = 120;
 
-const SYSTEM_PROMPT = `คุณคือระบบคัดกรองคุณภาพน้ำดื่มเบื้องต้นของตู้กดน้ำ GoGo Water
+// Lid open longer than this (s) right now → warning. Env LID_OPEN_WARN_S, default 60.
+const LID_OPEN_WARN_DEFAULT_S = 60;
+function lidOpenWarnS(): number {
+  const n = Number(process.env.LID_OPEN_WARN_S);
+  return Number.isInteger(n) && n >= 1 && n <= 86400 ? n : LID_OPEN_WARN_DEFAULT_S;
+}
+
+const systemPrompt = (lidWarnS: number) => `คุณคือระบบคัดกรองคุณภาพน้ำดื่มเบื้องต้นของตู้กดน้ำ GoGo Water
 - เป็นการคัดกรองจากเซนเซอร์เท่านั้น ไม่ได้ตรวจเชื้อโรคหรือโลหะหนัก อย่าอ้างว่าน้ำปลอดเชื้อ
 - tds_ppm: ปริมาณสารละลาย (ppm), เกิน 1000 ถือว่าไม่ควรดื่ม
 - turbidity: แรงดัน (mV) ดิบจากเซนเซอร์ความขุ่นที่ยังไม่สอบเทียบ ไม่รู้ว่าค่ามากแปลว่าใสหรือขุ่น
@@ -20,6 +27,11 @@ const SYSTEM_PROMPT = `คุณคือระบบคัดกรองคุ
 - d_turb: การเปลี่ยนแปลงของ turbidity (mV) จากการตรวจครั้งก่อน ถ้าเปลี่ยนเกิน ±300 mV ไม่ว่าทิศไหน ให้ตอบ warning
   (น้ำอาจเปลี่ยนสภาพ) · d_turb เป็น null หรือเปลี่ยนน้อย = ไม่เอาความขุ่นมาประกอบการตัดสินเลย
 - water_age_h: ชั่วโมงตั้งแต่เติมน้ำ, lid_open_s: วินาทีที่ฝาถังเปิด, light_lux_h: แสงสะสม (lux·ชั่วโมง) — น้ำเก่า ฝาเปิดนาน หรือโดนแสงมาก เสี่ยงตะไคร่/ปนเปื้อน
+- light_lux: ความสว่างที่ถังตอนนี้ (lux) จาก BH1750 · ถ้าเกิน 1000 ให้ตอบ warning (ถังโดนแดด/แสงแรง เสี่ยงตะไคร่และน้ำอุ่น)
+  และ reason ต้องบอกว่าเป็นเพราะแสง · แสงทำให้เป็นได้แค่ warning ห้ามตอบ unsafe เพราะแสง
+- lid_open_now_s: ฝาถังเปิดค้างอยู่ตอนนี้มากี่วินาที (null = ฝาปิดหรือไม่มีข้อมูล) · ถ้าเกิน ${lidWarnS} ให้ตอบ warning
+  (ฝาเปิดค้างนาน เสี่ยงสิ่งปนเปื้อน) · ฝาทำให้เป็นได้แค่ warning ห้ามตอบ unsafe เพราะฝา
+  (ต่างจาก lid_open_s = ระยะเวลาที่ฝาเปิดในครั้งที่เพิ่งปิดไป)
 - ค่า null แปลว่าไม่มีข้อมูล (เซนเซอร์ยังไม่ต่อ) ห้ามเดาค่า
 ตอบ status เป็น safe, warning หรือ unsafe และ reason เป็นภาษาไทยสั้น ๆ ไม่เกิน ${MAX_REASON} ตัวอักษร`;
 
@@ -32,13 +44,16 @@ const RESPONSE_SCHEMA = {
   required: ["status", "reason"],
 };
 
+/** CheckInput + Node2 context the server looked up (not sent by the Gateway). */
+export type AiInput = CheckInput & { light_lux: number | null; lid_open_now_s: number | null };
+
 export type AiResult = { ok: true; status: Status; reason: string } | { ok: false; why: string };
 
 /**
  * Ask Gemini. Never throws. On any failure returns { ok:false, why } where `why` is a short
  * category safe to log (no key, no response body).
  */
-export async function askGemini(input: CheckInput): Promise<AiResult> {
+export async function askGemini(input: AiInput): Promise<AiResult> {
   const key = process.env.GEMINI_API_KEY;
   if (!key) return { ok: false, why: "no key" };
   const model = process.env.GEMINI_MODEL || DEFAULT_MODEL;
@@ -51,7 +66,7 @@ export async function askGemini(input: CheckInput): Promise<AiResult> {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": key }, // key in header, never in URL
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        systemInstruction: { parts: [{ text: systemPrompt(lidOpenWarnS()) }] },
         contents: [{ role: "user", parts: [{ text: JSON.stringify(input) }] }],
         generationConfig: {
           responseMimeType: "application/json",

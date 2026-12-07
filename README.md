@@ -268,6 +268,10 @@ Header เหมือน `/api/ingest` · ทุกค่าตัวเลข�
 - `status`: `safe` \| `warning` \| `unsafe` — **Gateway: `unsafe` → ไม่เปิดน้ำ · `safe`/`warning` → เปิดได้** (warning ขึ้นเตือนบน OLED)
 - `source`: `ai` (Gemini ตอบ) \| `rule_only` (AI ล่ม/ช้าเกิน 5 วิ → ใช้กฎอย่างเดียว, `reason` ขึ้นต้น `AI offline:`)
 - กฎ: `tds_ppm > 1000` → unsafe · `tds_ppm` เป็น null → warning · อื่น ๆ → safe · ผลสุดท้าย = แย่กว่าระหว่าง AI กับกฎ
+- **ค่าจาก Node2 ที่ server หาเอง** (Gateway ไม่ต้องส่ง, ห้ามส่งมาใน body): ก่อนถาม Gemini, server อ่านตาราง `readings` ของ `node_id = 2` (timeout 1.5 วิ · error = null แล้วตรวจต่อ)
+  - `light_lux` = lux ล่าสุดที่ไม่เก่ากว่า 60 วิ · เกิน 1000 → Gemini ตอบ warning (แสงแรง) — ไม่มีวัน unsafe เพราะแสง
+  - `lid_open_now_s` = ฝาเปิดค้างอยู่ตอนนี้มากี่วินาที (นับจาก `lid_event` เปิดล่าสุด · ฝาปิด/ไม่มีข้อมูล = null) · เกิน `LID_OPEN_WARN_S` (env, default 60) → warning — ไม่มีวัน unsafe เพราะฝา
+  - ทั้งสองค่าใช้แค่ใน prompt ของ Gemini (กฎในโค้ดไม่ได้ใช้) → ถ้า AI offline จะไม่มีผลกับคำตอบ
 - error: `401` / `400` / `413` / `415` เหมือน ingest · `500` = บันทึกไม่สำเร็จ (Gateway ใช้กฎในเครื่องแทน)
 
 ### 9.4 ตารางใน Supabase (สำหรับ Dashboard)
@@ -302,6 +306,8 @@ Header เหมือน `/api/ingest` · ทุกค่าตัวเลข�
 | `created_at` | timestamptz | เวลาที่ตรวจ |
 | `node_id` | smallint | node ของน้ำ |
 | `tds_ppm`, `turbidity`, `temp_c`, `d_tds`, `d_turb`, `water_age_h`, `lid_open_s`, `light_lux_h` | real | ค่าที่ส่งมาตรวจ (null = ไม่มี) |
+| `light_lux` | real | lux ของ Node2 ตอนตรวจ (≤ 60 วิ, server หาเอง · null = ไม่มี) |
+| `lid_open_now_s` | integer | ฝาเปิดค้างอยู่กี่วินาทีตอนตรวจ (null = ฝาปิด/ไม่มีข้อมูล) |
 | `trigger` | text | เหตุที่ตรวจ (ดู §9.3) |
 | `status` | text | ผลสุดท้าย `safe` \| `warning` \| `unsafe` |
 | `reason` | text | เหตุผลภาษาไทย |
