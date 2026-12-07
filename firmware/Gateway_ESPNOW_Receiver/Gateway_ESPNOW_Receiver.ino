@@ -24,7 +24,7 @@
 // water run into it. Every check therefore starts with a sample:
 //   SAMPLING : no cup -> servo open SAMPLE_OPEN_MS -> close -> wait SAMPLE_SETTLE_MS
 //              -> sample = latest Node1 value received AFTER the servo closed (none -> sample failed)
-//              cup seen while the servo is open -> close at once, sample cancelled, wait for the cup to go
+//              ultrasonic ignored while sampling: the sample stream is in its view (a cup gets <= 2 s of sample water)
 //   CHECKING : cloudTask POSTs /api/check with the sample -> result stored in sh
 //   Triggers that sample: boot (5 s after boot, Wi-Fi up) · periodic (DEMO 2 min / real 6 h) · lid_closed
 //   Trigger without a sample: lid_open (lid open >= 60 s, uses the last sample's values, log/alert only)
@@ -809,11 +809,7 @@ void loop() {
       if (hits >= NEED_OPEN) cupPlaced();             // no network call: last sample result decides
       else if (hits == 0 && far) maybeStartSampling();
       break;
-    case SAMPLING:                                    // cup under the open tap -> close now, cancel the sample
-      if (samplePhase == 0) {
-        hits = (d < OPEN_CM) ? hits + 1 : 0;
-        if (hits >= NEED_OPEN) { removeNote = "sampling"; closeTap(WAIT_REMOVE, "cup while sampling -> sample cancelled"); }
-      }
+    case SAMPLING:   // ignore ultrasonic: the sample stream falls exactly where a cup stands (2 s only)
       break;
     case CHECKING:                                    // tap is closed; a cup waits for the result in WAIT_CUP
       break;
