@@ -1,4 +1,4 @@
-import { buildPaths, fmtAgo, fmtPpm, NO_DATA, SOURCE_LABEL, STATUS_LABEL, TDS_LIMIT, TRIGGER_LABEL, type WaterLevel } from "@/lib/dashboard";
+import { buildPaths, fmtAgo, fmtPpm, NO_DATA, SOURCE_LABEL, STATUS_LABEL, TDS_LIMIT_PPM, TRIGGER_LABEL, type WaterLevel } from "@/lib/dashboard";
 import type { ChartPoint, Check } from "@/lib/types";
 import { Chip } from "./ui";
 
@@ -45,7 +45,8 @@ export function StatusCard({ check, now }: { check: Check | undefined; now: numb
   );
 }
 
-function Sparkline({ pts, now }: { pts: ChartPoint[]; now: number }) {
+/** pts.t = index (0 = oldest of the last checks), not a time. */
+function Sparkline({ pts }: { pts: ChartPoint[] }) {
   if (pts.length === 0) return <div className="h-12 rounded-lg bg-inner" aria-hidden />;
   const vals = pts.map((p) => p.ppm);
   let lo = Math.min(...vals);
@@ -54,10 +55,10 @@ function Sparkline({ pts, now }: { pts: ChartPoint[]; now: number }) {
   lo = Math.max(0, lo - pad);
   hi = hi + pad;
   const { line, area, dots } = buildPaths(pts, {
-    w: 200, h: 46, t0: now - 3_600_000, t1: now, yMin: lo, yMax: hi, maxGapMs: 5 * 60_000,
+    w: 200, h: 46, t0: 0, t1: Math.max(1, pts.length - 1), yMin: lo, yMax: hi, maxGapMs: Infinity,
   });
   return (
-    <svg role="img" aria-label="แนวโน้ม TDS 1 ชั่วโมงล่าสุด" width="100%" height="48" viewBox="0 0 200 48" preserveAspectRatio="none">
+    <svg role="img" aria-label={`TDS ผลตรวจ ${pts.length} ครั้งล่าสุด`} width="100%" height="48" viewBox="0 0 200 48" preserveAspectRatio="none">
       <path d={area} fill="#38BDF8" fillOpacity="0.15" />
       <path d={line} fill="none" stroke="#38BDF8" strokeWidth="2" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
       {dots.map((d, i) => (
@@ -67,7 +68,7 @@ function Sparkline({ pts, now }: { pts: ChartPoint[]; now: number }) {
   );
 }
 
-/** Big number = TDS of the latest sample (checks); sparkline = Node1 readings trend. */
+/** Big number = TDS of the latest sample (checks); sparkline = TDS of the last sample checks. */
 export function TdsCard({ ppm, spark, now }: { ppm: number | null; spark: ChartPoint[]; now: number | null }) {
   return (
     <div className="flex flex-col gap-1.5 rounded-2xl border border-line bg-card p-5">
@@ -81,8 +82,8 @@ export function TdsCard({ ppm, spark, now }: { ppm: number | null; spark: ChartP
         </span>
         {ppm != null && <span className="text-[15px] text-muted">ppm</span>}
       </div>
-      {now != null ? <Sparkline pts={spark} now={now} /> : <div className="h-12" />}
-      <span className="text-[13px] text-muted">เกณฑ์กรมอนามัย ≤ {TDS_LIMIT} ppm</span>
+      {now != null ? <Sparkline pts={spark} /> : <div className="h-12" />}
+      <span className="text-[13px] text-muted">เกณฑ์ ประกาศ สธ. ฉบับที่ 61 ≤ {TDS_LIMIT_PPM} ppm</span>
     </div>
   );
 }

@@ -1,7 +1,9 @@
 // Pure helpers for the dashboard (no React, easy to explain/test).
 import type { ChartPoint, Check, Reading } from "./types";
 
-export const TDS_LIMIT = 1000; // ppm — กรมอนามัย
+// ppm — ประกาศ สธ. ฉบับที่ 61 (น้ำบริโภคในภาชนะบรรจุที่ปิดสนิท) + มอก.257-2549: ไม่เกิน 500 มก./ล.
+// The only place the dashboard keeps this number — keep equal to TDS_LIMIT_PPM in lib/checkValidate.ts (API rule).
+export const TDS_LIMIT_PPM = 500;
 export const ONLINE_MS = 30_000; // node is "online" if last reading is newer than this
 export const NODE1 = 1;
 export const NODE2 = 2;
@@ -135,26 +137,64 @@ export function buildPaths(
   return { line: line.trim(), area: area.trim(), dots };
 }
 
-/** Merge one new reading into bucketed chart points (keeps a running average per bucket). */
-export function mergeIntoBuckets(
-  pts: (ChartPoint & { n: number })[],
-  r: Reading,
-  bucketS: number,
-  fromMs: number,
-): (ChartPoint & { n: number })[] {
-  if (r.tds_ppm == null) return pts;
-  const t = Date.parse(r.received_at);
-  const size = bucketS * 1000;
-  const b = Math.floor(t / size) * size; // same origin as date_bin(…, '2000-01-01') for these sizes
-  const out = pts.filter((p) => p.t >= fromMs - size);
-  const last = out[out.length - 1];
-  if (last && last.t === b) {
-    const n = last.n + 1;
-    out[out.length - 1] = { t: b, ppm: (last.ppm * last.n + r.tds_ppm) / n, n };
-  } else if (!last || b > last.t) {
-    out.push({ t: b, ppm: r.tds_ppm, n: 1 });
+// ---------- history chart = sample values of every check (table `checks`) ----------
+/** One check as a chart point. Values are the measured sample; null = no value (line breaks there). */
+export type HistoryPoint = {
+  t: number;
+  tds: number | null;
+  turb: number | null;
+  temp: number | null;
+  status: Check["status"];
+  trigger: string;
+};
+export type SeriesKey = "tds" | "turb" | "temp";
+export const SERIES: Record<SeriesKey, { tab: string; title: string; unit: string; digits: number }> = {
+  tds: { tab: "TDS", title: "TDS (ppm)", unit: "ppm", digits: 0 },
+  turb: { tab: "ความขุ่น", title: "ความขุ่น (mV สัมพัทธ์ — สูง = ใส)", unit: "mV", digits: 0 },
+  temp: { tab: "อุณหภูมิ", title: "อุณหภูมิน้ำ (°C)", unit: "°C", digits: 1 },
+};
+export const HISTORY_COLUMNS = "created_at, tds_ppm, turbidity, temp_c, status, trigger";
+
+/** Trigger "lid_open" re-sends the previous sample's values (no new sample) → not a history point. */
+export const isSampleCheck = (c: Pick<Check, "trigger">) => c.trigger !== "lid_open";
+
+export const toHistoryPoint = (c: Pick<Check, "created_at" | "tds_ppm" | "turbidity" | "temp_c" | "status" | "trigger">): HistoryPoint => ({
+  t: Date.parse(c.created_at),
+  tds: c.tds_ppm,
+  turb: c.turbidity,
+  temp: c.temp_c,
+  status: c.status,
+  trigger: c.trigger,
+});
+
+/**
+ * Line + one dot per point for one series. The line breaks at null values only
+ * (checks come every 2 min … 6 h, so a long gap is normal, not "offline").
+ */
+export function seriesPaths(
+  pts: HistoryPoint[],
+  key: SeriesKey,
+  opts: { w: number; h: number; t0: number; t1: number; yMin: number; yMax: number },
+) {
+  const { w, h, t0, t1, yMin, yMax } = opts;
+  const x = (t: number) => ((t - t0) / Math.max(1, t1 - t0)) * w;
+  const y = (v: number) => h - ((Math.min(Math.max(v, yMin), yMax) - yMin) / Math.max(1e-9, yMax - yMin)) * h;
+  let line = "";
+  let pen = false; // false → next point starts a new segment
+  const dots: { cx: number; cy: number; p: HistoryPoint }[] = [];
+  for (const p of pts) {
+    const v = p[key];
+    if (v == null || !Number.isFinite(v)) {
+      pen = false;
+      continue;
+    }
+    const cx = x(p.t);
+    const cy = y(v);
+    line += `${pen ? "L" : "M"}${cx.toFixed(1)} ${cy.toFixed(1)} `;
+    pen = true;
+    dots.push({ cx, cy, p });
   }
-  return out;
+  return { line: line.trim(), dots };
 }
 
 // ---------- event log (derived from real rows) ----------
