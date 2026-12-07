@@ -25,8 +25,10 @@
 //   SAMPLING : no cup -> servo open SAMPLE_OPEN_MS -> close -> wait SAMPLE_SETTLE_MS
 //              -> sample = latest Node1 value received AFTER the servo closed (none -> sample failed)
 //              ultrasonic ignored while sampling: the sample stream is in its view (a cup gets <= 2 s of sample water)
+//              lid opens while the tap is open -> tap closes, sample cancelled, restarts after the lid closes
 //   CHECKING : cloudTask POSTs /api/check with the sample -> result stored in sh
-//   Triggers that sample: boot (5 s after boot, Wi-Fi up) · periodic (DEMO 2 min / real 6 h) · lid_closed
+//   Triggers that sample: boot (5 s after boot, Wi-Fi up, lid state known: Node2 seen, or 15 s more without Node2)
+//                         · periodic (DEMO 2 min / real 6 h) · lid_closed
 //   Trigger without a sample: lid_open (lid open >= 60 s, uses the last sample's values, log/alert only)
 //
 // Water decision (decide(), when a cup is placed — no network call):
@@ -66,6 +68,7 @@ const uint32_t RESULT_MAX_AGE_MS = DEMO_MODE ? 5UL * 60 * 1000 : CHECK_INTERVAL_
 const uint32_t SAMPLE_OPEN_MS    = 2000;               // servo open: water runs into the measuring chamber
 const uint32_t SAMPLE_SETTLE_MS  = 6000;               // after closing: wait for a Node1 reading of the sample
 const uint32_t BOOT_DELAY_MS     = 5000;               // first (boot) sample no earlier than this after boot
+const uint32_t LID_WAIT_MS       = 15000;              // boot sample waits this much longer for Node2 (lid state)
 const float    TDS_LIMIT         = 1000.0;             // local rule (ppm)
 const uint32_t CHECK_WAIT_MS     = 30000;              // CHECKING: loop shows CHECKING at most this long
 const uint32_t CHECK_RETRY_MS    = 60000;              // after a failed sample/check, retry sooner than the interval
@@ -396,6 +399,7 @@ const char* retryTrig = "periodic"; float retryLidS = NAN;
 
 // lid (Node2)
 uint32_t lidOpenAt = 0;               // millis() when the lid opened, 0 = closed
+bool lidKnown = false;                // any message from Node2 since boot -> lid state is known
 bool lidCleared = false;              // open >= LID_MIN_OPEN_S -> result cleared
 bool lidLongFired = false;            // "lid_open" check already sent for this opening
 bool lidDirty = false;                // lid closed (or spoiled a sample) while a round was busy -> one more round
@@ -629,6 +633,7 @@ void handleRx(const RxItem &it, char *body, size_t cap, size_t &len, int &nBatch
     portEXIT_CRITICAL(&mux);
   }
   if (m.node_id == 2) {
+    lidKnown = true;
     bool open = m.flags & FLAG_LID_OPEN;
     if (m.type == MSG_LID_EVENT) {
       if (open) lidOpened(now);
@@ -676,7 +681,10 @@ void scheduleRound(uint32_t now, bool wifi) {
   portENTER_CRITICAL(&mux); bool test = sh.testReq; sh.testReq = false; portEXIT_CRITICAL(&mux);
   if (test) { requestSample("periodic", NAN); return; }              // TEST_MODE "check" / "tds"
   if (!bootRequested) {
-    if (wifi && now >= BOOT_DELAY_MS) { bootRequested = true; requestSample("boot", NAN); }
+    if (wifi && now >= BOOT_DELAY_MS && (lidKnown || now >= BOOT_DELAY_MS + LID_WAIT_MS)) {
+      if (!lidKnown) Serial.println("[LID] unknown (no Node2) -> sampling anyway");
+      bootRequested = true; requestSample("boot", NAN);   // lid open -> maybeStartSampling() waits
+    }
     return;
   }
   if (lidDirty && !lidOpenAt) { lidDirty = false; requestSample("lid_closed", lastLidOpenS); return; }
@@ -794,6 +802,14 @@ void loop() {
   if (millis() - tRead < 60) return; tRead = millis();
   if (st != CHECKING) { Decision dd = decide(tRead); waterSafe = dd.safe; safeLabel = dd.label; noWhy = dd.why; }
   if (st == OPEN && millis() - tOpen >= TIMEOUT_MS) { removeNote = ""; closeTap(WAIT_REMOVE, "timeout 8s"); return; }
+  if (st == SAMPLING && samplePhase == 0) {      // lid opened while the tap runs -> stop, sample again after close
+    portENTER_CRITICAL(&mux); bool lid = sh.lidOpen; portEXIT_CRITICAL(&mux);
+    if (lid) {                                    // sentReqId not set -> maybeStartSampling() restarts this request
+      s.write(CLOSE_DEG); tMove = millis(); hits = 0; hist = 0; st = WAIT_CUP;
+      Serial.println("SAMPLING cancelled: lid opened");
+      return;
+    }
+  }
   if (st == SAMPLING && samplingTick()) return;
   if (st == CHECKING && checkingTick()) return;
 
