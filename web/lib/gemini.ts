@@ -10,7 +10,7 @@ const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const TIMEOUT_MS = 5000;
 export const MAX_REASON = 120;
 
-// Lid open longer than this (s) right now → warning. Env LID_OPEN_WARN_S, default 60.
+// Lid still open longer than this (s) on trigger "lid_open" → warning. Env LID_OPEN_WARN_S, default 60.
 const LID_OPEN_WARN_DEFAULT_S = 60;
 function lidOpenWarnS(): number {
   const n = Number(process.env.LID_OPEN_WARN_S);
@@ -26,12 +26,15 @@ const systemPrompt = (lidWarnS: number) => `คุณคือระบบคั
 - d_tds: การเปลี่ยนแปลงของ TDS จากการตรวจครั้งก่อน ถ้าพุ่งขึ้นผิดปกติให้ระวัง
 - d_turb: การเปลี่ยนแปลงของ turbidity (mV) จากการตรวจครั้งก่อน ถ้าเปลี่ยนเกิน ±300 mV ไม่ว่าทิศไหน ให้ตอบ warning
   (น้ำอาจเปลี่ยนสภาพ) · d_turb เป็น null หรือเปลี่ยนน้อย = ไม่เอาความขุ่นมาประกอบการตัดสินเลย
-- water_age_h: ชั่วโมงตั้งแต่เติมน้ำ, lid_open_s: วินาทีที่ฝาถังเปิด, light_lux_h: แสงสะสม (lux·ชั่วโมง) — น้ำเก่า ฝาเปิดนาน หรือโดนแสงมาก เสี่ยงตะไคร่/ปนเปื้อน
+- water_age_h: ชั่วโมงตั้งแต่เติมน้ำ, light_lux_h: แสงสะสม (lux·ชั่วโมง) — น้ำเก่าหรือโดนแสงมาก เสี่ยงตะไคร่/ปนเปื้อน
 - light_lux: ความสว่างที่ถังตอนนี้ (lux) จาก BH1750 · ถ้าเกิน 1000 ให้ตอบ warning (ถังโดนแดด/แสงแรง เสี่ยงตะไคร่และน้ำอุ่น)
   และ reason ต้องบอกว่าเป็นเพราะแสง · แสงทำให้เป็นได้แค่ warning ห้ามตอบ unsafe เพราะแสง
-- lid_open_now_s: ฝาถังเปิดค้างอยู่ตอนนี้มากี่วินาที (null = ฝาปิดหรือไม่มีข้อมูล) · ถ้าเกิน ${lidWarnS} ให้ตอบ warning
-  (ฝาเปิดค้างนาน เสี่ยงสิ่งปนเปื้อน) · ฝาทำให้เป็นได้แค่ warning ห้ามตอบ unsafe เพราะฝา
-  (ต่างจาก lid_open_s = ระยะเวลาที่ฝาเปิดในครั้งที่เพิ่งปิดไป)
+- trigger: เหตุที่ตรวจ · boot / periodic / lid_closed = เพิ่งเก็บน้ำตัวอย่างใหม่มาวัด
+- lid_open_s กับ trigger "lid_open": ฝาถังยังเปิดค้างอยู่ตอนนี้ มานาน lid_open_s วินาที (ไม่ได้เก็บตัวอย่างใหม่)
+  ถ้า lid_open_s เกิน ${lidWarnS} ให้ตอบ warning และ reason ต้องบอกว่าฝาเปิดค้างนาน (เสี่ยงสิ่งปนเปื้อน)
+  · ฝาทำให้เป็นได้แค่ warning ห้ามตอบ unsafe เพราะฝา
+- lid_open_s กับ trigger "lid_closed": ฝาเพิ่งปิด หลังเปิดไป lid_open_s วินาที และค่าที่ส่งมาคือน้ำตัวอย่างหลังปิดฝา
+  → ตัดสินจากค่าตัวอย่าง ไม่ต้องเตือนเพราะฝาอย่างเดียว
 - ค่า null แปลว่าไม่มีข้อมูล (เซนเซอร์ยังไม่ต่อ) ห้ามเดาค่า
 ตอบ status เป็น safe, warning หรือ unsafe และ reason เป็นภาษาไทยสั้น ๆ ไม่เกิน ${MAX_REASON} ตัวอักษร`;
 
@@ -44,8 +47,8 @@ const RESPONSE_SCHEMA = {
   required: ["status", "reason"],
 };
 
-/** CheckInput + Node2 context the server looked up (not sent by the Gateway). */
-export type AiInput = CheckInput & { light_lux: number | null; lid_open_now_s: number | null };
+/** CheckInput + Node2 light the server looked up (not sent by the Gateway). */
+export type AiInput = CheckInput & { light_lux: number | null };
 
 export type AiResult = { ok: true; status: Status; reason: string } | { ok: false; why: string };
 

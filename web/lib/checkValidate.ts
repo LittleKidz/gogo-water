@@ -1,7 +1,9 @@
 // Validation for POST /api/check (Gateway asks "is the water safe?").
 
-// cup = cup placed under the tap · delta = TDS changed > TDS_DELTA since the last check
-export const TRIGGERS = ["lid_closed", "periodic", "dashboard", "boot", "cup", "delta"] as const;
+// boot / periodic / lid_closed = Gateway took a fresh water sample first
+// lid_open = lid still open ≥ 60 s (no new sample; lid_open_s = seconds open so far)
+// cup / delta = no longer sent by the Gateway (kept so older firmware is still accepted)
+export const TRIGGERS = ["lid_closed", "lid_open", "periodic", "dashboard", "boot", "cup", "delta"] as const;
 export type Trigger = (typeof TRIGGERS)[number];
 
 // Numeric inputs: every one may be null (sensor not connected / no value yet).
