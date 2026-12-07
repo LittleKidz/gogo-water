@@ -55,7 +55,7 @@ GoGo Water เป็น**ระบบคัดกรองน้ำดื่ม�
 - **ESP-NOW ต้องอยู่ channel เดียวกับ hotspot 2.4 GHz** ที่ Gateway ต่ออยู่ → Node ต้อง scan หา SSID ของ hotspot แล้วใช้ channel นั้น
 - **Gateway → Cloud:** HTTPS (ตรวจ certificate ด้วย root CA) + `Authorization: Bearer <DEVICE_TOKEN>`
 - **`/api/check`** = กฎ (TDS > 1000 ppm → unsafe) + Gemini → ผลสุดท้าย = **อันที่แย่กว่า** (AI เข้มขึ้นได้ แต่ผ่อนกฎไม่ได้)
-- **ตรวจเมื่อ (trigger):** `boot` · `cup` (วางแก้ว) · `delta` (TDS เปลี่ยน > 50 ppm) · `periodic` (DEMO 5 นาที / จริง 6 ชม.) · `lid_closed` (Node2 ปิดฝา) · `dashboard` (ปุ่มบน dashboard — ภายหลัง)
+- **ตรวจเมื่อ (trigger):** `boot` · `cup` (วางแก้ว) · `delta` (TDS เปลี่ยน > 50 ppm) · `periodic` (DEMO 5 นาที / จริง 6 ชม.) · `lid_closed` (Node2 ปิดฝา · ฝาเปิด ≥ 2 วิ · ห่างครั้งก่อน ≥ 30 วิ) · `dashboard` (ปุ่มบน dashboard — ภายหลัง)
 - Gateway เปิดก๊อกเมื่อ: ผล cloud ไม่ใช่ `unsafe` **และ** มี TDS สดจาก Node1 (≤ 60 วิ) ที่ ≤ 1000 ppm · cloud ล่ม → ใช้กฎในเครื่อง (ไม่มี TDS = ไม่เปิด)
 
 ## 3. บอร์ด / เซนเซอร์ / ขา
@@ -334,16 +334,16 @@ RPC: `readings_bucketed(p_node_id, p_from, p_bucket_s)` → ค่าเฉล�
 - **โฟลเดอร์:** `firmware/Node2_Lid_Light/` (copy `common/node_msg.h` และ `secrets.h`)
 - **บอร์ด:** ESP32-S3 · Hall KY-003 → **GPIO5** (`INPUT_PULLUP`, active LOW, ใช้ interrupt) · BH1750 → **SDA 8 / SCL 9**, `0x23`
 - **ต้องส่ง:**
-  - `MSG_LID_EVENT` **ทันที**ที่ฝาเปลี่ยนสถานะ (debounce ~50 ms)
+  - `MSG_LID_EVENT` **ทันที**ที่ฝาเปลี่ยนสถานะ (debounce ~300 ms กันมือสั่น)
     - เปิด: `flags |= FLAG_LID_OPEN`
-    - ปิด: `flags` ไม่มี bit นี้ + `lid_open_s` = เปิดไปกี่วินาที → Gateway จะสั่งตรวจน้ำ (trigger `lid_closed`)
+    - ปิด: `flags` ไม่มี bit นี้ + `lid_open_s` = เปิดไปกี่วินาที → Gateway จะสั่งตรวจน้ำ (trigger `lid_closed`) ถ้า `lid_open_s` ≥ 2 และห่างจาก `lid_closed` ครั้งก่อน ≥ 30 วิ · ไม่งั้น Gateway พิมพ์ `[LID] skip lid_closed: …` (ปรับได้ที่ `LID_MIN_OPEN_S` / `LID_CHECK_GAP_MS`)
   - `MSG_READING` ทุก **5 วินาที**: `lux` + สถานะฝาใน `flags`
   - `node_id = 2` · TDS/ความขุ่นปล่อยเป็นค่า "ไม่มีข้อมูล" (`nodeMsgInit` ทำให้แล้ว)
 - **Hall:** ใน ISR แค่ตั้ง flag (`volatile bool`) แล้วไปอ่าน/ส่งใน `loop()` — **ห้าม** `Serial.print` หรือ `esp_now_send` ใน ISR
   - ต้องเช็คกับของจริงว่า "เจอแม่เหล็ก (LOW)" = ฝาปิดหรือฝาเปิด ตามตำแหน่งที่ติดแม่เหล็ก
 - **channel / MAC:** เหมือน Node1 (scan `WIFI_SSID`, `GATEWAY_MAC`)
 - **ทดสอบเอง:** Serial ขึ้น `lux=…` ทุก 5 วิ (เอามือบัง → ค่าลด) · เอาแม่เหล็กเข้า-ออก → ขึ้น `LID OPEN` / `LID CLOSED open_s=…` ครั้งเดียวต่อการเปลี่ยน (ไม่เด้งหลายครั้ง)
-- **เสร็จเมื่อ:** Gateway ขึ้น `[RX] node=2 type=2 … lid=0/…s` แล้วตามด้วย `[CHECK] trigger=lid_closed … HTTP 200` · ในตาราง `readings` มีแถว `node_id=2` ที่มี `lux` / `lid_open`
+- **เสร็จเมื่อ:** Gateway ขึ้น `[RX] node=2 type=2 … lid=0/…s` แล้วตามด้วย `[CHECK] trigger=lid_closed … HTTP 200` (เปิดฝาค้าง ≥ 2 วิ ก่อนปิด) · ในตาราง `readings` มีแถว `node_id=2` ที่มี `lux` / `lid_open`
 
 ## 12. เริ่มทำงาน: Dashboard + LINE
 
