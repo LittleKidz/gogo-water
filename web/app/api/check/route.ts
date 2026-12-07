@@ -1,7 +1,7 @@
 import { after } from "next/server";
 import { json, readDeviceJson } from "@/lib/auth";
 import { type CheckInput, rank, ruleCheck, validateCheck, worse } from "@/lib/checkValidate";
-import { askGemini, MAX_REASON } from "@/lib/gemini";
+import { askGemini, type HistoryRow, MAX_REASON } from "@/lib/gemini";
 import { notifyLidOpen, notifyLight, notifyUnsafe } from "@/lib/line";
 import { getAdminClient } from "@/lib/supabase/server";
 
@@ -45,6 +45,37 @@ async function node2Context(): Promise<Node2Context> {
   } catch (e) {
     console.warn("[check] node2 lookup skipped:", e instanceof Error ? e.name : "error");
     return NO_NODE2;
+  }
+}
+
+// Recent checks of the same node → Gemini compares the current sample with a baseline / trend.
+const HISTORY_LIMIT = 5;
+const HISTORY_TIMEOUT_MS = 1500;
+
+/**
+ * Last HISTORY_LIMIT checks of this node that measured a sample (tds_ppm not null, trigger ≠ lid_open),
+ * oldest → newest. Read before the insert, so the current check is not in it.
+ * Never throws: any error/timeout → [] and the check goes on.
+ */
+async function checkHistory(nodeId: number): Promise<HistoryRow[]> {
+  try {
+    const r = await getAdminClient()
+      .from("checks")
+      .select("created_at, tds_ppm, turbidity, temp_c, status")
+      .eq("node_id", nodeId)
+      .not("tds_ppm", "is", null)
+      .neq("trigger", "lid_open")
+      .order("created_at", { ascending: false })
+      .limit(HISTORY_LIMIT)
+      .abortSignal(AbortSignal.timeout(HISTORY_TIMEOUT_MS));
+    if (r.error) {
+      console.warn("[check] history lookup failed:", r.error.message);
+      return [];
+    }
+    return ((r.data ?? []) as HistoryRow[]).reverse();
+  } catch (e) {
+    console.warn("[check] history lookup skipped:", e instanceof Error ? e.name : "error");
+    return [];
   }
 }
 
@@ -117,10 +148,10 @@ export async function POST(request: Request) {
 
   const rule = ruleCheck(input);
 
-  const node2 = await node2Context();
+  const [node2, history] = await Promise.all([node2Context(), checkHistory(input.node_id)]);
 
   const t0 = Date.now();
-  const ai = await askGemini({ ...input, ...node2 });
+  const ai = await askGemini({ ...input, ...node2 }, history);
   const aiLatency = Date.now() - t0;
 
   let status = rule.status;

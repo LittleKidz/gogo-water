@@ -17,6 +17,12 @@ function lidOpenWarnS(): number {
   return Number.isInteger(n) && n >= 1 && n <= 86400 ? n : LID_OPEN_WARN_DEFAULT_S;
 }
 
+// Trend rule (prompt only): jump vs baseline, or a steady rise → warning, never unsafe.
+// Placeholders — tune with Node1's real noise level.
+const JUMP_PCT = 50;
+const JUMP_PPM = 100;
+const RISE_STEPS = 3;
+
 const systemPrompt = (lidWarnS: number) => `คุณคือระบบคัดกรองคุณภาพน้ำดื่มเบื้องต้นของตู้กดน้ำ GoGo Water
 - เป็นการคัดกรองจากเซนเซอร์เท่านั้น ไม่ได้ตรวจเชื้อโรคหรือโลหะหนัก อย่าอ้างว่าน้ำปลอดเชื้อ
 - tds_ppm: ปริมาณสารละลาย (ppm), เกิน 1000 ถือว่าไม่ควรดื่ม
@@ -36,6 +42,12 @@ const systemPrompt = (lidWarnS: number) => `คุณคือระบบคั
 - lid_open_s กับ trigger "lid_closed": ฝาเพิ่งปิด หลังเปิดไป lid_open_s วินาที และค่าที่ส่งมาคือน้ำตัวอย่างหลังปิดฝา
   → ตัดสินจากค่าตัวอย่าง ไม่ต้องเตือนเพราะฝาอย่างเดียว
 - ค่า null แปลว่าไม่มีข้อมูล (เซนเซอร์ยังไม่ต่อ) ห้ามเดาค่า
+- ประวัติ: ผลตรวจตัวอย่างก่อนหน้าของ node เดียวกัน (เก่า→ใหม่) และ baseline_tds = median ของ tds_ppm ในประวัติ (คำนวณให้แล้ว)
+  · tds_ppm ปัจจุบันต่างจาก baseline_tds เกิน ${JUMP_PCT}% และเกิน ${JUMP_PPM} ppm = กระโดดผิดปกติ → warning
+  · tds_ppm ขึ้นต่อเนื่อง (ค่าในประวัติล่าสุดรวมค่าปัจจุบัน เพิ่มขึ้นติดกันอย่างน้อย ${RISE_STEPS} ครั้ง) → warning
+  · แนวโน้มทำให้เป็นได้แค่ warning ห้ามตอบ unsafe เพราะแนวโน้ม (unsafe มาจาก tds_ppm เกิน 1000 เท่านั้น)
+  · ประวัติว่าง = ประเมินจากค่าปัจจุบันตามปกติ
+  · ถ้าเตือนเพราะแนวโน้ม reason ต้องอ้างตัวเลข ทั้งค่าปัจจุบันและ baseline เช่น "TDS 450 ppm สูงกว่าค่าปกติ (median 125 ppm)"
 ตอบ status เป็น safe, warning หรือ unsafe และ reason เป็นภาษาไทยสั้น ๆ ไม่เกิน ${MAX_REASON} ตัวอักษร`;
 
 const RESPONSE_SCHEMA = {
@@ -50,13 +62,50 @@ const RESPONSE_SCHEMA = {
 /** CheckInput + Node2 light the server looked up (not sent by the Gateway). */
 export type AiInput = CheckInput & { light_lux: number | null };
 
+/** One earlier sample check of the same node (route.ts reads it from `checks`). */
+export type HistoryRow = {
+  created_at: string;
+  tds_ppm: number | null;
+  turbidity: number | null;
+  temp_c: number | null;
+  status: string | null;
+};
+
+function median(xs: number[]): number | null {
+  if (xs.length === 0) return null;
+  const s = [...xs].sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+const cell = (v: number | string | null) => (v === null ? "-" : String(v));
+
+/** User message: current values + short history table (oldest → newest) + baseline. */
+function userMessage(input: AiInput, history: HistoryRow[]): string {
+  const now = Date.now();
+  const tds = history.map((h) => h.tds_ppm).filter((x): x is number => typeof x === "number" && Number.isFinite(x));
+  const base = median(tds);
+  const lines = [`ค่าปัจจุบัน: ${JSON.stringify(input)}`];
+  if (history.length === 0) {
+    lines.push("ประวัติ: ไม่มี");
+  } else {
+    lines.push("ประวัติ (เก่า→ใหม่): นาทีก่อน | tds_ppm | turbidity | temp_c | status");
+    for (const h of history) {
+      const ago = Math.max(0, Math.round((now - Date.parse(h.created_at)) / 60000));
+      lines.push(`${Number.isFinite(ago) ? ago : "-"} | ${cell(h.tds_ppm)} | ${cell(h.turbidity)} | ${cell(h.temp_c)} | ${cell(h.status)}`);
+    }
+    lines.push(`baseline_tds (median): ${base === null ? "null" : Math.round(base * 10) / 10}`);
+  }
+  return lines.join("\n");
+}
+
 export type AiResult = { ok: true; status: Status; reason: string } | { ok: false; why: string };
 
 /**
  * Ask Gemini. Never throws. On any failure returns { ok:false, why } where `why` is a short
  * category safe to log (no key, no response body).
  */
-export async function askGemini(input: AiInput): Promise<AiResult> {
+export async function askGemini(input: AiInput, history: HistoryRow[] = []): Promise<AiResult> {
   const key = process.env.GEMINI_API_KEY;
   if (!key) return { ok: false, why: "no key" };
   const model = process.env.GEMINI_MODEL || DEFAULT_MODEL;
@@ -70,7 +119,7 @@ export async function askGemini(input: AiInput): Promise<AiResult> {
       headers: { "Content-Type": "application/json", "x-goog-api-key": key }, // key in header, never in URL
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt(lidOpenWarnS()) }] },
-        contents: [{ role: "user", parts: [{ text: JSON.stringify(input) }] }],
+        contents: [{ role: "user", parts: [{ text: userMessage(input, history) }] }],
         generationConfig: {
           responseMimeType: "application/json",
           responseJsonSchema: RESPONSE_SCHEMA,
