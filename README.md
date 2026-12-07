@@ -176,7 +176,7 @@ git pull --rebase && git push
 | **Node1** | อ่าน TDS + ความขุ่น → ส่ง NodeMsg v2 | `firmware/Node1_ESPNOW_Sender/` |
 | **Node2** | Hall (ฝา) + BH1750 → ส่ง NodeMsg v2 | `firmware/Node2_Lid_Light/` |
 | **Dashboard / UI** | หน้า dashboard | `web/components/dashboard/`, `web/hooks/`, `web/lib/dashboard.ts`, `web/app/page.tsx` |
-| **LINE** | แจ้งเตือนผ่าน LINE Messaging API | `web/lib/line.ts` (ใหม่) — ต่อเข้า `/api/check` ร่วมกับ Backend |
+| **LINE** | แจ้งเตือนผ่าน LINE Messaging API | `web/lib/line.ts` — ต่อเข้า `/api/check` แล้ว (ดู §12) |
 
 ---
 
@@ -413,8 +413,18 @@ npm run dev          # http://localhost:3000
 
 - ทุกตัวคืน `Promise<boolean>` (ส่งสำเร็จ = `true`) · **ไม่ throw** · timeout 3 วิ · ไม่มี env / HTTP error → `console.warn` แล้วคืน `false`
 - ทุกข้อความมีเวลา (Asia/Bangkok), `check_id` และลิงก์ https://gogo-water.vercel.app
-- ⬜ ยังเหลือ (Backend): ต่อเข้า `/api/check` (ส่งเฉพาะตอนสถานะเปลี่ยน กันสแปม) + เพิ่ม `LINE_CHANNEL_ACCESS_TOKEN`, `LINE_TO` ใน Vercel
-- เสร็จทั้งระบบเมื่อ: ส่ง `tds_ppm: 1500` ไป `/api/check` แล้ว LINE เด้งข้อความ 1 ครั้ง
+- ✅ ต่อเข้า `/api/check` แล้ว (2026-12-07, Backend) + เพิ่ม `LINE_CHANNEL_ACCESS_TOKEN`, `LINE_TO` ใน Vercel แล้ว
+  - ส่งด้วย `after()` จาก `next/server` → ส่งหลังตอบ Gateway แล้ว ไม่ทำให้ช้า และ LINE ล่มก็ยังตอบ 200 เหมือนเดิม
+  - ส่งเฉพาะตอนเปลี่ยน (เทียบกับ check ก่อนหน้าของ node เดียวกัน) กันสแปม:
+
+| แจ้ง | เมื่อไร |
+|---|---|
+| ⚠️ unsafe | check นี้ `unsafe` และ check ก่อนหน้าไม่ใช่ `unsafe` (หรือไม่มี) |
+| ☀️ แสงแรง | `light_lux` ของ check นี้ > 1000 และของก่อนหน้าเป็น null หรือ ≤ 1000 |
+| 🔓 ฝาเปิดค้าง | trigger `lid_open` — Gateway ส่งครั้งเดียวต่อการเปิดฝา 1 ครั้ง เมื่อเปิดค้าง ≥ 60 วิ (เปิดสั้นกว่านั้น/ตอนปิดฝา ไม่แจ้ง) |
+
+- ดูผลใน Vercel runtime logs: `[check] LINE: x/y sent`
+- ⬜ ทดสอบบน production: `tds 1500` → LINE 1 ครั้ง (ส่งซ้ำ → ไม่เด้ง) · ไฟฉายส่อง BH1750 → แสงแรง · เปิดฝา ≥ 60 วิ → ฝาเปิดค้าง
 
 ## 13. Gateway (อ้างอิง)
 
