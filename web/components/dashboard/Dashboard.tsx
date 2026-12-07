@@ -3,7 +3,6 @@
 import { useMemo, useState } from "react";
 import { useDashboardData } from "@/hooks/useDashboardData";
 import { deriveEvents, fmtAgo, fmtRssi, NO_DATA, ONLINE_MS, packetDelivery, type RangeKey } from "@/lib/dashboard";
-import Sidebar from "./Sidebar";
 import Header from "./Header";
 import { StatusCard, TdsCard, ValueCard } from "./KpiCards";
 import TdsChart from "./TdsChart";
@@ -68,9 +67,8 @@ export default function Dashboard() {
   ];
 
   return (
-    <div className="flex min-h-screen flex-col md:flex-row">
-      <Sidebar />
-      <main id="overview" className="min-w-0 flex-1 px-4 pt-6 pb-10 md:px-7">
+    <div className="min-h-screen">
+      <main id="overview" className="min-w-0 px-4 pt-6 pb-10 md:px-7">
         <div className="mx-auto flex max-w-[1360px] flex-col gap-5">
           <Header live={live} lastAt={newest?.received_at} />
 
