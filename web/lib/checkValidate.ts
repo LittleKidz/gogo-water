@@ -55,7 +55,7 @@ export function validateCheck(x: unknown): { ok: true; input: CheckInput } | { o
   return { ok: true, input };
 }
 
-// ---------- decision ----------
+// ---------- decision (the code rule itself: lib/checkRules.ts) ----------
 
 export type Status = "safe" | "warning" | "unsafe";
 export const STATUSES: readonly Status[] = ["safe", "warning", "unsafe"];
@@ -63,15 +63,6 @@ const RANK: Record<Status, number> = { safe: 0, warning: 1, unsafe: 2 };
 
 // ประกาศ สธ. ฉบับที่ 61 (น้ำบริโภคในภาชนะบรรจุที่ปิดสนิท) + มอก.257-2549: ≤ 500 มก./ล. (Total Solids)
 export const TDS_LIMIT_PPM = 500;
-
-/** Fixed rule (always runs; final answer can never be better than this). */
-export function ruleCheck(input: CheckInput): { status: Status; reason: string } {
-  if (input.tds_ppm === null) return { status: "warning", reason: "ไม่มีค่า TDS จากเซนเซอร์" };
-  if (input.tds_ppm > TDS_LIMIT_PPM) {
-    return { status: "unsafe", reason: `TDS ${Math.round(input.tds_ppm)} ppm เกินเกณฑ์ ${TDS_LIMIT_PPM} ppm` };
-  }
-  return { status: "safe", reason: `TDS ${Math.round(input.tds_ppm)} ppm อยู่ในเกณฑ์` };
-}
 
 /** The worse of two statuses (safe < warning < unsafe). */
 export const worse = (a: Status, b: Status): Status => (RANK[a] >= RANK[b] ? a : b);

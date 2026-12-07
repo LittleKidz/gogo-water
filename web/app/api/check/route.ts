@@ -1,12 +1,10 @@
 import { after } from "next/server";
 import { json, readDeviceJson } from "@/lib/auth";
-import { type CheckInput, rank, ruleCheck, type Status, TDS_LIMIT_PPM, validateCheck, worse } from "@/lib/checkValidate";
-import { askAI, type HistoryRow, MAX_REASON } from "@/lib/ai";
+import { type CheckInput, rank, type Status, TDS_LIMIT_PPM, validateCheck, worse } from "@/lib/checkValidate";
+import { type HistoryRow, LIGHT_WARN_LUX, MAX_REASON, ruleCheck, trendFacts } from "@/lib/checkRules";
+import { askAI } from "@/lib/ai";
 import { notifyLidOpen, notifyLight, notifyUnsafe } from "@/lib/line";
 import { getAdminClient } from "@/lib/supabase/server";
-
-// Strong light alert threshold — keep equal to the "light_lux > 1000 → warning" rule in the ai.ts prompt.
-const LIGHT_ALERT_LUX = 1000;
 
 // Node2 (BH1750) light, looked up server-side from `readings` — no firmware change needed.
 // The lid is NOT looked up here: the Gateway tracks it and sends trigger "lid_open" + lid_open_s.
@@ -48,7 +46,7 @@ async function node2Context(): Promise<Node2Context> {
   }
 }
 
-// Recent checks of the same node (any status) → the AI looks for a steady rise.
+// Recent checks of the same node (any status) → steady-rise rule (code rule + AI).
 const HISTORY_LIMIT = 5;
 const HISTORY_TIMEOUT_MS = 1500;
 
@@ -86,8 +84,8 @@ async function checkHistory(nodeId: number): Promise<HistoryRow[]> {
 
 /**
  * TDS of this node's last BASELINE_LIMIT sample checks with status "safe" decided WITH the AI
- * (source "ai"), not older than BASELINE_MAX_AGE_DAYS. Rule-only rows are left out: without the AI
- * any TDS ≤ 500 ppm is "safe", so they could let dirty water into the baseline.
+ * (source "ai"), not older than BASELINE_MAX_AGE_DAYS. Rule-only rows are left out: the AI never
+ * saw them, only the code rule's fixed thresholds did.
  * Never throws: any error/timeout → [] (no baseline) and the check goes on.
  */
 async function safeTdsHistory(nodeId: number): Promise<number[]> {
@@ -122,7 +120,7 @@ async function safeTdsHistory(nodeId: number): Promise<number[]> {
  * LINE alerts after a check is stored (runs via after(): never delays or changes the response).
  * Alert on change only, compared with the previous check of the same node:
  *   unsafe  → previous not unsafe (or none)
- *   light   → light_lux crosses LIGHT_ALERT_LUX (previous null or ≤ it)
+ *   light   → light_lux crosses LIGHT_WARN_LUX (previous null or ≤ it)
  *   lid     → trigger "lid_open" (the Gateway sends it once per lid opening)
  * Never throws. If the previous check can't be read → treated as none (a repeat alert beats a missed one).
  */
@@ -156,7 +154,7 @@ async function sendLineAlerts(p: {
       jobs.push(notifyUnsafe({ tds_ppm: p.input.tds_ppm, reason: p.reason, source: p.source, check_id: p.checkId }));
     }
     const prevLux = prev?.light_lux ?? null;
-    if (p.lightLux !== null && p.lightLux > LIGHT_ALERT_LUX && (prevLux === null || prevLux <= LIGHT_ALERT_LUX)) {
+    if (p.lightLux !== null && p.lightLux > LIGHT_WARN_LUX && (prevLux === null || prevLux <= LIGHT_WARN_LUX)) {
       jobs.push(notifyLight({ lux: p.lightLux, check_id: p.checkId }));
     }
     if (p.input.trigger === "lid_open" && p.input.lid_open_s !== null) {
@@ -174,7 +172,8 @@ async function sendLineAlerts(p: {
 
 /**
  * POST /api/check — Gateway asks whether the water is safe to dispense.
- * Rule always runs; the AI (OpenRouter) adds context. Final = the worse of the two (AI can only be stricter).
+ * The code rule (lib/checkRules.ts: TDS limit + lid, light, turbidity and trend warnings) always runs;
+ * the AI chain adds context. Final = the worse of the two (AI can only be stricter).
  * Response: { status, reason, source: "ai" | "rule_only", check_id }
  */
 export async function POST(request: Request) {
@@ -185,16 +184,16 @@ export async function POST(request: Request) {
   if (!v.ok) return json(400, { ok: false, error: v.error });
   const input = v.input;
 
-  const rule = ruleCheck(input);
-
   const [node2, history, safeTds] = await Promise.all([
     node2Context(),
     checkHistory(input.node_id),
     safeTdsHistory(input.node_id),
   ]);
+  const ctx = { ...input, ...node2 };
+  const rule = ruleCheck(ctx, trendFacts(input.tds_ppm, history, safeTds));
 
   const t0 = Date.now();
-  const ai = await askAI({ ...input, ...node2 }, history, safeTds);
+  const ai = await askAI(ctx, history, safeTds);
   const aiLatency = Date.now() - t0;
 
   let status = rule.status;
@@ -206,13 +205,14 @@ export async function POST(request: Request) {
     console.log(`[check] AI answered by ${ai.model} in ${aiLatency} ms${before}`);
     // By design only TDS above the limit makes water unsafe, and the rule already catches that.
     // Trend, light, lid and turbidity can only warn, so an AI "unsafe" without it counts as "warning".
-    // Its reason is dropped then: in tests it came with false claims such as "TDS 120 ppm เกิน 500 ppm".
+    // Its reason is dropped then (in tests it came with false claims such as "TDS 120 ppm เกิน 500 ppm"):
+    // the rule's own warning reason if it has one, else a plain one.
     let aiStatus: Status = ai.status;
     let aiReason = ai.reason;
     if (ai.status === "unsafe" && rule.status !== "unsafe") {
       console.warn("[check] AI said unsafe below the TDS limit → warning");
       aiStatus = "warning";
-      aiReason = input.tds_ppm === null
+      aiReason = rule.status === "warning" || input.tds_ppm === null
         ? rule.reason
         : `TDS ${Math.round(input.tds_ppm)} ppm ยังไม่เกินเกณฑ์ ${TDS_LIMIT_PPM} ppm แต่ AI ให้เฝ้าระวัง`;
     }

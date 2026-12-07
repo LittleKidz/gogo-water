@@ -95,7 +95,7 @@ supabase/migrations/            SQL ของตาราง readings, checks (�
 web/                            Next.js: API + dashboard → deploy อัตโนมัติขึ้น Vercel เมื่อ push เข้า main
   app/api/ingest/route.ts         รับข้อมูลจาก Gateway → readings
   app/api/check/route.ts          กฎ + AI → checks
-  lib/                            validate, auth, ai (OpenRouter + Gemini สำรอง), supabase client, ฟังก์ชันของ dashboard
+  lib/                            validate, checkRules (กฎในโค้ด), auth, ai (OpenRouter + รุ่นสำรอง), supabase client, ฟังก์ชันของ dashboard
   hooks/useDashboardData.ts       ดึงข้อมูล + realtime ของ dashboard
   components/dashboard/           การ์ด/กราฟของ dashboard
 docs/design/dashboard-mockup.dc.html   mockup ของ dashboard (อ้างอิงดีไซน์)
@@ -267,18 +267,17 @@ Header เหมือน `/api/ingest` · ทุกค่าตัวเลข�
 { "status": "safe", "reason": "ข้อความภาษาไทยสั้น ๆ", "source": "ai", "check_id": 42 }
 ```
 - `status`: `safe` \| `warning` \| `unsafe` — **Gateway: `unsafe` → ไม่เปิดน้ำ · `safe`/`warning` → เปิดได้** (warning ขึ้นเตือนบน OLED)
-- `source`: `ai` (AI ตอบ) \| `rule_only` (AI ทุกตัวใน chain ล่ม/รวมเกิน 5 วิ → ใช้กฎอย่างเดียว, `reason` ขึ้นต้น `AI offline:`)
-- **AI chain** (`lib/ai.ts`): ถามทีละตัวจนได้คำตอบที่ถูกรูปแบบ ภายในเวลารวม 5 วิ (ตัวละ ≤ 3 วิ ยกเว้นตัวสุดท้ายที่เหลือได้เวลาที่เหลือทั้งหมด) → ① `OPENROUTER_MODEL` (default `nvidia/nemotron-3.5-super-vl:free`) → ② Gemini ตรง (`GEMINI_API_KEY`, `GEMINI_MODEL` default `gemini-3.5-flash-lite` · ไม่ตั้ง key = ข้าม) → ③ `google/gemma-4-31b-it:free` → ④ `nvidia/nemotron-3.5-lightning:free` → ⑤ `google/gemma-4-26b-a4b-it:free` · ตอบผิดรูปแบบ / 429 / ค้าง → ตัวถัดไป · โควตา `:free` หมด → ข้าม `:free` ที่เหลือทั้งหมด (ใช้โควตาร่วมกัน) ไป Gemini · server คำนวณ "กระโดดผิดปกติ" กับ "ขึ้นต่อเนื่อง" ให้เป็น ใช่/ไม่ใช่ ทุกโมเดลจึงใช้กฎเดียวกัน · Vercel log บอกว่าโมเดลไหนตอบ: `[check] AI answered by …`
-- กฎ: `tds_ppm > 500` → unsafe (ประกาศ สธ. ฉบับที่ 61 + มอก.257-2549) · `tds_ppm` เป็น null → warning · อื่น ๆ → safe · ผลสุดท้าย = แย่กว่าระหว่าง AI กับกฎ · **AI ตอบ unsafe ได้เฉพาะตอนกฎก็ unsafe** (TDS เกิน 500) ไม่งั้นนับเป็น warning (`ai_status` ยังเก็บคำตอบเดิมของ AI)
+- `source`: `ai` (AI ตอบ) \| `rule_only` (AI ทุกตัวใน chain ล่ม/รวมเกิน 5 วิ → ใช้กฎในโค้ดอย่างเดียว ซึ่งยังเตือนเรื่องฝา แสง ความขุ่น แนวโน้มได้ · `reason` = `AI offline: ` + เหตุผลของกฎ เตือนหลายข้อต่อกันด้วย ` · `)
+- **AI chain** (`lib/ai.ts`): ถามทีละตัวจนได้คำตอบที่ถูกรูปแบบ ภายในเวลารวม 5 วิ (ตัวละ ≤ 3 วิ ยกเว้นตัวสุดท้ายที่เหลือได้เวลาที่เหลือทั้งหมด) → ① `OPENROUTER_MODEL` (default `nvidia/nemotron-3.5-super-vl:free`) → ② `google/gemma-4-31b-it:free` → ③ `nvidia/nemotron-3.5-lightning:free` → ④ `google/gemma-4-26b-a4b-it:free` → ⑤ `stealth/tinsel-alpha` (ราคา 0 แต่ไม่ใช่ `:free` → ไม่ใช้โควตาฟรี · stealth = ชั่วคราว ผู้ให้บริการเก็บ prompt · บังคับ reasoning ใช้ ~5 วิ ในงบ 5 วิ ตอบทันราว 1 ใน 3) · OpenRouter อย่างเดียว (เลิกใช้ Gemini แล้ว) · ตอบผิดรูปแบบ / 429 / ค้าง → ตัวถัดไป · โควตา `:free` หมด → ข้าม `:free` ที่เหลือทั้งหมด (ใช้โควตาร่วมกัน) ไป ⑤ ทันที ได้เวลาที่เหลือทั้งหมด · รุ่นที่ปิด reasoning ไม่ได้ (`REASONING_MANDATORY` ใน `ai.ts`, ดูจาก `GET /api/v1/models` → `reasoning.mandatory`) ไม่ส่ง "ปิด reasoning" และให้ `max_tokens` มากขึ้น · server คำนวณ "กระโดดผิดปกติ" กับ "ขึ้นต่อเนื่อง" ให้เป็น ใช่/ไม่ใช่ ทุกโมเดลจึงใช้กฎเดียวกัน · Vercel log บอกว่าโมเดลไหนตอบ: `[check] AI answered by …`
+- **กฎในโค้ด** (`lib/checkRules.ts` · ทำงานทุกครั้ง ไม่ต้องพึ่ง AI): `tds_ppm > 500` → unsafe (ประกาศ สธ. ฉบับที่ 61 + มอก.257-2549 · ทางเดียวที่จะ unsafe) · warning เมื่อ: ฝาเปิดค้าง · แสง > 1000 lux · `tds_ppm` เป็น null · TDS กระโดดเทียบ baseline · TDS ขึ้นติดกัน ≥ 3 ครั้ง · `d_turb` เกิน ±300 mV · ไม่เข้าข้อไหน → safe · prompt ของ AI ใช้เกณฑ์ชุดเดียวกัน (import จากไฟล์นี้) · ผลสุดท้าย = แย่กว่าระหว่าง AI กับกฎ (AI เตือนเพิ่มได้ แต่ลบคำเตือนของกฎไม่ได้) · **AI ตอบ unsafe ได้เฉพาะตอนกฎก็ unsafe** (TDS เกิน 500) ไม่งั้นนับเป็น warning (`ai_status` ยังเก็บคำตอบเดิมของ AI)
 - **ประวัติและค่าปกติ:** ก่อนถาม AI, server ดึงจาก `checks` ของ node เดียวกัน (`tds_ppm` ไม่ null, ไม่รวม trigger `lid_open`, timeout 1.5 วิ · error → ว่าง แล้วตรวจต่อ) 2 ชุด
   - **ประวัติ** = 5 แถวล่าสุดทุกสถานะ → ส่งเป็นตาราง (เก่า→ใหม่) ใช้ดูว่า TDS ขึ้นติดกันไหม
-  - **`baseline_tds`** = median ของ TDS จาก 20 แถวล่าสุดที่ `status = safe` **และ** `source = ai` ภายใน 7 วัน → ค่าปกติมาจากน้ำที่ผ่านการตรวจเท่านั้น น้ำที่เคยได้ warning/unsafe ไม่ถูกนับ (แถว `rule_only` ไม่นับ เพราะไม่มี AI ทุกค่า ≤ 500 ได้ safe หมด) · server คำนวณผลต่างกับค่าปัจจุบันให้ AI ด้วย · ไม่มีแถวเลย = null (ข้ามกฎกระโดด)
-  - TDS **สูงกว่า** baseline เกิน 50% **และ** เกิน 100 ppm หรือขึ้นติดกัน ≥ 3 ครั้ง → AI ตอบ warning พร้อมตัวเลข · ต่ำกว่า baseline (เช่น เพิ่งเปลี่ยนน้ำ) ไม่เตือน — ไม่มีวัน unsafe เพราะแนวโน้ม (prompt เท่านั้น, AI offline = ไม่มีผล) · เกณฑ์เป็นค่าตั้งต้น ปรับตาม noise จริงของ Node1
+  - **`baseline_tds`** = median ของ TDS จาก 20 แถวล่าสุดที่ `status = safe` **และ** `source = ai` ภายใน 7 วัน → ค่าปกติมาจากน้ำที่ผ่านการตรวจเท่านั้น น้ำที่เคยได้ warning/unsafe ไม่ถูกนับ (แถว `rule_only` ไม่นับ เพราะ AI ไม่ได้ดูแถวนั้น) · server คำนวณผลต่างกับค่าปัจจุบันให้ AI ด้วย · ไม่มีแถวเลย = null (ข้ามกฎกระโดด)
+  - TDS **สูงกว่า** baseline เกิน 50% **และ** เกิน 100 ppm หรือขึ้นติดกัน ≥ 3 ครั้ง → warning พร้อมตัวเลข (กฎในโค้ด · AI offline ก็ยังเตือน) · ต่ำกว่า baseline (เช่น เพิ่งเปลี่ยนน้ำ) ไม่เตือน — ไม่มีวัน unsafe เพราะแนวโน้ม · เกณฑ์เป็นค่าตั้งต้น ปรับตาม noise จริงของ Node1
   - น้ำเพี้ยนแล้วจะเตือนต่อจนกว่า TDS กลับมาใกล้ค่าปกติ · ถ้าตั้งใจเปลี่ยนแหล่งน้ำจริง จะเตือนจนกว่าแถว safe เก่าจะเกิน 7 วัน
 - **ค่าจาก Node2 ที่ server หาเอง** (Gateway ไม่ต้องส่ง, ห้ามส่งมาใน body): ก่อนถาม AI, server อ่านตาราง `readings` ของ `node_id = 2` (timeout 1.5 วิ · error = null แล้วตรวจต่อ)
-  - `light_lux` = lux ล่าสุดที่ไม่เก่ากว่า 60 วิ · เกิน 1000 → AI ตอบ warning (แสงแรง) — ไม่มีวัน unsafe เพราะแสง
-- **ฝา:** Gateway จับเวลาเอง แล้วส่ง trigger `lid_open` + `lid_open_s` · `lid_open_s` เกิน `LID_OPEN_WARN_S` (env, default 60) → AI ตอบ warning และ reason บอกว่าฝาเปิดค้างนาน — ไม่มีวัน unsafe เพราะฝา · `lid_closed` ตัดสินจากตัวอย่างหลังปิดฝา ไม่เตือนเพราะฝาอย่างเดียว
-- แสงและฝาใช้แค่ใน prompt ของ AI (กฎในโค้ดไม่ได้ใช้) → ถ้า AI offline จะไม่มีผลกับคำตอบ
+  - `light_lux` = lux ล่าสุดที่ไม่เก่ากว่า 60 วิ · เกิน 1000 → warning (แสงแรง · กฎในโค้ด) — ไม่มีวัน unsafe เพราะแสง
+- **ฝา:** Gateway จับเวลาเอง แล้วส่ง trigger `lid_open` + `lid_open_s` (ส่งค่า TDS ของตัวอย่างล่าสุดซ้ำ ไม่ได้วัดใหม่) · `lid_open_s` **ตั้งแต่** `LID_OPEN_WARN_S` (env, default 60 = เท่ากับที่ Gateway ส่ง `lid_open` จึงเตือนทุกครั้ง) → warning "ฝาเปิดค้าง … วินาที" (กฎในโค้ด · AI offline ก็ยังเตือน) — ไม่มีวัน unsafe เพราะฝา · `lid_closed` ตัดสินจากตัวอย่างหลังปิดฝา ไม่เตือนเพราะฝาอย่างเดียว
 - error: `401` / `400` / `413` / `415` เหมือน ingest · `500` = บันทึกไม่สำเร็จ (Gateway ใช้กฎในเครื่องแทน)
 
 ### 9.4 ตารางใน Supabase (สำหรับ Dashboard)
@@ -320,7 +319,7 @@ Header เหมือน `/api/ingest` · ทุกค่าตัวเลข�
 | `reason` | text | เหตุผลภาษาไทย |
 | `source` | text | `ai` \| `rule_only` |
 | `ai_status` | text | คำตอบของ AI ก่อนรวมกับกฎ (null ถ้า AI ล่ม) |
-| `rule_status` | text | ผลของกฎ |
+| `rule_status` | text | ผลของกฎในโค้ด (`lib/checkRules.ts`: TDS, ฝา, แสง, ความขุ่น, แนวโน้ม) |
 | `ai_latency_ms` | integer | AI ใช้เวลากี่ ms |
 
 RPC: `readings_bucketed(p_node_id, p_from, p_bucket_s)` → ค่าเฉลี่ย TDS ตามช่วงเวลา (ใช้ทำกราฟ, ย้อนหลังได้ ≤ 8 วัน)
@@ -490,8 +489,8 @@ WAIT CUP ──(เห็นแก้ว 3 ครั้ง)──► decide() �
 - Board → cloud เป็น **HTTPS เท่านั้น** · Gateway ตรวจ certificate ของ server ด้วย root CA ใน `ca_cert.h` (ไม่ใช้ `setInsecure()`)
 - Gateway ยืนยันตัวด้วย `Authorization: Bearer <DEVICE_TOKEN>` · server เทียบแบบ constant-time และ validate ทุก field ก่อนบันทึก
 - Supabase secret key อยู่ฝั่ง server (Vercel env) เท่านั้น · เบราว์เซอร์ใช้ publishable key ซึ่ง**อ่านได้อย่างเดียว**ผ่าน Row Level Security
-- OpenRouter API key (`OPENROUTER_API_KEY`) และ Gemini API key (`GEMINI_API_KEY`, AI สำรอง) อยู่ใน Vercel env · ไม่ log key และไม่ส่ง error ของ AI กลับไปที่บอร์ด
-- **โควตารุ่น `:free` ของ OpenRouter (ต่อบัญชี นับรวมทุกการเรียก รวมการทดสอบ):** 50 ครั้ง/วัน · เคยซื้อเครดิต ≥ 10 → 1000 ครั้ง/วัน · รีเซ็ต 00:00 UTC (07:00 ไทย) · เกินโควตา → HTTP 429 → ข้ามไป Gemini (ถ้าตั้ง key) ไม่งั้น `rule_only` · `DEMO_MODE` ตรวจทุก 2 นาที ≈ 720 ครั้ง/วัน **เกิน 50** · เช็คที่ใช้ไปแล้ว: `GET https://openrouter.ai/api/v1/key` → `free_model_daily_requests`
+- OpenRouter API key (`OPENROUTER_API_KEY`) อยู่ใน Vercel env (`GEMINI_API_KEY` / `GEMINI_MODEL` ไม่ใช้แล้ว ลบได้) · ไม่ log key และไม่ส่ง error ของ AI กลับไปที่บอร์ด
+- **โควตารุ่น `:free` ของ OpenRouter (ต่อบัญชี นับรวมทุกการเรียก รวมการทดสอบ):** 50 ครั้ง/วัน · เคยซื้อเครดิต ≥ 10 → 1000 ครั้ง/วัน · รีเซ็ต 00:00 UTC (07:00 ไทย) · เกินโควตา → HTTP 429 → ข้ามไป `stealth/tinsel-alpha` (ไม่ใช้โควตานี้ แต่ช้า) ไม่ทันก็ `rule_only` (กฎในโค้ดยังเตือนครบ) · `openrouter/free` ก็ใช้โควตานี้ · `DEMO_MODE` ตรวจทุก 2 นาที ≈ 720 ครั้ง/วัน **เกิน 50** · เช็คที่ใช้ไปแล้ว: `GET https://openrouter.ai/api/v1/key` → `free_model_daily_requests`
 - ไม่ commit secret: `.env*`, `firmware/**/secrets.h` อยู่ใน `.gitignore` — commit ได้แค่ `secrets.example.h` / `.env.example`
 - แผนต่อไป: HMAC + กัน replay บนข้อความ ESP-NOW (ใช้ `boot_id`, `seq`, `hmac[8]` ที่จองไว้)
 
@@ -503,9 +502,8 @@ WAIT CUP ──(เห็นแก้ว 3 ครั้ง)──► decide() �
 - [DFRobot Gravity TDS (SEN0244) wiki](https://wiki.dfrobot.com/Gravity__Analog_TDS_Sensor___Meter_For_Arduino_SKU__SEN0244) — สูตรแปลง TDS
 - [Next.js](https://nextjs.org) · [Supabase](https://supabase.com) (`@supabase/supabase-js`) · [Vercel](https://vercel.com)
 - [OpenRouter API](https://openrouter.ai/docs/api-reference/chat-completion) (REST Chat Completions, `response_format: json_object`)
-- [Gemini API](https://aistudio.google.com/api-reference/generate-content) (REST `generateContent`, structured output — AI สำรอง)
 - [LINE Messaging API](https://developers.line.biz/en/docs/messaging-api/)
 
 **การใช้ AI tool (ประกาศตามข้อกำหนดวิชา)**
 - **Claude / Claude Code (Anthropic)** — ช่วยออกแบบระบบ, เขียนและรีวิวโค้ด (firmware, API, dashboard), เอกสาร · ทุกคนตรวจและทำความเข้าใจโค้ดของตัวเองก่อน commit · รายละเอียดอยู่ในรายงาน
-- **OpenRouter (nvidia/nemotron-3.5-super-vl:free + รุ่นสำรอง) และ Gemini (Google, สำรอง)** — เป็น**ส่วนหนึ่งของระบบ**: `/api/check` ใช้ AI ประเมินคุณภาพน้ำร่วมกับกฎตายตัว
+- **OpenRouter (nvidia/nemotron-3.5-super-vl:free + รุ่นสำรอง)** — เป็น**ส่วนหนึ่งของระบบ**: `/api/check` ใช้ AI ประเมินคุณภาพน้ำร่วมกับกฎตายตัว
