@@ -400,8 +400,21 @@ npm run dev          # http://localhost:3000
 - ใช้ **LINE Messaging API** (push message) — LINE Notify ปิดบริการไปแล้ว
 - ส่งเมื่อ: `/api/check` ได้ผล **`unsafe`** (แนะนำส่งเฉพาะตอนเปลี่ยนจากไม่ unsafe → unsafe กันสแปม) พร้อม `reason`, ค่า TDS, เวลา
 - **token เก็บใน Vercel env เท่านั้น** (เช่น `LINE_CHANNEL_ACCESS_TOKEN`, `LINE_TO`) — ห้ามใส่ในโค้ด/README/แชทกลุ่ม · ขอให้เจ้าของ Backend เพิ่มใน Vercel
-- เขียนเป็นฟังก์ชันใน `web/lib/line.ts` (เช่น `notifyUnsafe(...)`) → Backend จะเรียกจาก `/api/check` · ต้องไม่ทำให้ `/api/check` ช้า/ล่ม (timeout สั้น, error แล้วข้าม)
-- เสร็จเมื่อ: ส่ง `tds_ppm: 1500` ไป `/api/check` แล้ว LINE เด้งข้อความ 1 ครั้ง
+- เขียนเป็นฟังก์ชันใน `web/lib/line.ts` → Backend จะเรียกจาก `/api/check` · ต้องไม่ทำให้ `/api/check` ช้า/ล่ม (timeout สั้น, error แล้วข้าม)
+
+✅ ทำแล้ว (2026-12-07, Njch): `web/lib/line.ts` · ทดสอบส่งจริงแล้ว (ข้อความเข้า LINE ครบ 3 แบบ)
+
+| ฟังก์ชัน | ข้อความ |
+|---|---|
+| `pushLine(text)` | ส่งข้อความดิบ → `POST https://api.line.me/v2/bot/message/push` |
+| `notifyUnsafe({tds_ppm, reason, source, check_id})` | ⚠️ น้ำไม่ปลอดภัย + TDS + เหตุผล + ที่มา (`ai`/`rule_only`) |
+| `notifyLight({lux, check_id})` | ☀️ ถังน้ำโดนแสงแรง (x lux) กรุณาย้ายถังออกจากแดด |
+| `notifyLidOpen({seconds, check_id})` | 🔓 ฝาถังเปิดค้างไว้ n วินาที กรุณาปิดฝา |
+
+- ทุกตัวคืน `Promise<boolean>` (ส่งสำเร็จ = `true`) · **ไม่ throw** · timeout 3 วิ · ไม่มี env / HTTP error → `console.warn` แล้วคืน `false`
+- ทุกข้อความมีเวลา (Asia/Bangkok), `check_id` และลิงก์ https://gogo-water.vercel.app
+- ⬜ ยังเหลือ (Backend): ต่อเข้า `/api/check` (ส่งเฉพาะตอนสถานะเปลี่ยน กันสแปม) + เพิ่ม `LINE_CHANNEL_ACCESS_TOKEN`, `LINE_TO` ใน Vercel
+- เสร็จทั้งระบบเมื่อ: ส่ง `tds_ppm: 1500` ไป `/api/check` แล้ว LINE เด้งข้อความ 1 ครั้ง
 
 ## 13. Gateway (อ้างอิง)
 
