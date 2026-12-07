@@ -183,7 +183,7 @@ git pull --rebase && git push
 
 > สิ่งในหัวข้อนี้ทุกบอร์ดและ cloud ใช้ร่วมกัน ถ้าเปลี่ยนฝั่งเดียว ระบบจะพังเงียบ ๆ (Gateway ทิ้งข้อความ / API ตอบ 400)
 
-### 9.1 NodeMsg v2 (ESP-NOW) — `firmware/common/node_msg.h`
+### 9.1 NodeMsg v2 (ESP-NOW / UART) — `firmware/common/node_msg.h`
 
 `packed`, **40 byte คงที่**, little-endian (ESP32)
 
@@ -205,6 +205,10 @@ git pull --rebase && git push
 
 - สร้างข้อความด้วย **`nodeMsgInit(&m, nodeId, type, bootId, seq, millis())`** เสมอ → field ที่ไม่ได้ตั้ง = "ไม่มีข้อมูล" อัตโนมัติ แล้วค่อยใส่เฉพาะค่าที่ node ตัวเองมี
 - Gateway **ทิ้ง**ข้อความทันทีถ้า: ขนาดไม่ใช่ 40 byte · `version ≠ 2` · `type` ไม่ใช่ 1/2 · `node_id` ไม่อยู่ใน 1–32 (นับใน `[STATS] rejected=`)
+- **Node1 ส่งผ่านสาย UART** (บอร์ด Node1 brownout ตอนเปิด Wi-Fi) — ข้อความ 40 byte เดียวกัน ห่อเป็น frame 43 byte:
+  `0xAA 0x55` | NodeMsg 40 byte | XOR ของ 40 byte นั้น · Node1 GPIO17 (TX) → Gateway GPIO16 (RX2) · GND ร่วม · 115200 8N1
+  - Gateway: XOR ผิด → ทิ้ง นับใน `[STATS] uart_bad=` · version/type/node_id ไม่ผ่าน → นับใน `rejected=` เหมือน ESP-NOW
+  - UART ไม่มี RSSI → Gateway ส่ง `"rssi": null` ไป `/api/ingest` · Serial ขึ้น `[RX] … RSSI=- via=uart` (ESP-NOW = `via=espnow`)
 - ห้ามแก้ `node_msg.h` ใน sketch ตัวเอง — ถ้าต้องเปลี่ยน ให้ Gateway แก้ที่ `common/` แล้ว bump `NODE_MSG_VERSION` และทุกคน copy ใหม่
 
 ### 9.2 Gateway → `POST /api/ingest`
@@ -312,7 +316,8 @@ RPC: `readings_bucketed(p_node_id, p_from, p_bucket_s)` → ค่าเฉล�
 
 ## 10. เริ่มทำงาน: Node1 — คุณภาพน้ำ
 
-- **โฟลเดอร์:** `firmware/Node1_ESPNOW_Sender/` (โค้ดในนั้นตอนนี้เป็นเวอร์ชันเก่าบน DevKit + ข้อความ 15 byte → **เขียนใหม่เป็น S3 + NodeMsg v2**)
+- **โฟลเดอร์:** `firmware/Node1_ESPNOW_Sender/` (S3 + NodeMsg v2) · `#define LINK_UART 1` = ส่งผ่านสาย (ค่าเริ่มต้น) · `0` = ESP-NOW
+- **ส่งผ่าน UART:** Node1 GPIO17 (TX) → Gateway GPIO16 (RX2) · **GND ต่อร่วมกัน** · ไม่เปิดวิทยุเลย (กัน brownout) · frame ดู §9.1
 - **บอร์ด:** ESP32-S3 N16R8 · TDS SEN0244 → **GPIO1** · TS-300B → **GPIO2** · ทั้งคู่ ADC1
   - ถ้าเลี้ยงเซนเซอร์ 5V ต้องใช้วงจรแบ่งแรงดันให้ขา ADC ไม่เกิน 3.3V
 - **ต้องส่ง:** `MSG_READING` ทุก **2 วินาที**
@@ -320,13 +325,13 @@ RPC: `readings_bucketed(p_node_id, p_from, p_bucket_s)` → ค่าเฉล�
   - อ่านแต่ละค่าด้วย `analogReadMilliVolts()` 30 ครั้ง แล้วใช้ **median**
   - แปลง TDS ตามสูตรของ DFRobot (ชดเชยอุณหภูมิที่ 25 °C เพราะ Node1 ไม่มีเซนเซอร์อุณหภูมิ)
   - `boot_id = esp_random()` ครั้งเดียวใน `setup()` · `seq` +1 ทุกข้อความ
-- **channel:** scan หา `WIFI_SSID` → ใช้ channel ของ hotspot (ดูโค้ดเก่าใน sketch เป็นตัวอย่าง) · ถ้าส่งไม่ผ่านติดกันหลายครั้งให้ scan ใหม่
-- **ปลายทาง:** `GATEWAY_MAC` = MAC ของ Gateway (ดู §13)
+- **channel (เฉพาะ `LINK_UART 0`):** scan หา `WIFI_SSID` → ใช้ channel ของ hotspot (ดูโค้ดเก่าใน sketch เป็นตัวอย่าง) · ถ้าส่งไม่ผ่านติดกันหลายครั้งให้ scan ใหม่
+- **ปลายทาง (เฉพาะ `LINK_UART 0`):** `GATEWAY_MAC` = MAC ของ Gateway (ดู §13)
 - **ทดสอบเอง (ไม่มี Gateway ก็ได้):**
   - Serial ควรเห็น `sizeof(NodeMsg)=40`, ค่า mV / ppm ทุก 2 วิ, `Hotspot channel = N`
   - ไม่มี Gateway → สถานะการส่งของ ESP-NOW จะเป็น FAIL (ไม่มีคนตอบรับ) — ปกติ ให้ดูค่าที่อ่านได้ก่อน
   - จุ่มน้ำเปล่า vs น้ำเกลือ → ppm ต้องต่างกันชัด · น้ำใส vs น้ำขุ่น → `turb_mv` เปลี่ยน
-- **เสร็จเมื่อ:** Serial ของ Gateway ขึ้น `[RX] node=1 type=1 … TDS=… turb=…` และ `[POST] … HTTP 200` · บน dashboard มีค่า TDS เข้าทุก ~2 วิ · `[STATS] rejected=0`
+- **เสร็จเมื่อ:** Serial ของ Gateway ขึ้น `[RX] node=1 type=1 … TDS=… turb=… via=uart` และ `[POST] … HTTP 200` · บน dashboard มีค่า TDS เข้าทุก ~2 วิ · `[STATS] rejected=0 uart_bad=0`
 
 ## 11. เริ่มทำงาน: Node2 — ฝา + แสง
 
@@ -390,11 +395,12 @@ npm run dev          # http://localhost:3000
 ## 13. Gateway (อ้างอิง)
 
 - Sketch: `firmware/Gateway_ESPNOW_Receiver/` · บอร์ด DOIT ESP32 DEVKIT V1
+- รับข้อมูล 2 ทาง: **Node1 ผ่าน UART2** (GPIO16 = RX2, 115200, frame §9.1) · **Node2 ผ่าน ESP-NOW** — ทั้งคู่เข้าคิวเดียวกัน (PDR / TDS / `/api/ingest` เหมือนกัน)
 - **MAC ของ Gateway:** `28:56:2F:49:CD:E4` → ใน Node: `uint8_t GATEWAY_MAC[6] = {0x28, 0x56, 0x2F, 0x49, 0xCD, 0xE4};`
   - หาเอง: เปิด Serial Monitor 115200 ตอน Gateway บูต → บรรทัด `Gateway MAC = …`
   - ใส่ใน `GATEWAY_MAC` ของ Node1/Node2 เป็น `{0x.., 0x.., …}`
 - Serial ตอนบูต: `Gateway MAC = …` → `WiFi connected … channel=N` → `Gateway ready — ESP-NOW on channel N …`
-- บรรทัดที่ควรเห็นระหว่างทำงาน: `[RX] node=…` · `[POST] n message(s) -> HTTP 200` · `[CHECK] trigger=… -> HTTP 200 safe ai` · `[STATS] …` ทุก 30 วิ
+- บรรทัดที่ควรเห็นระหว่างทำงาน: `[RX] node=… via=uart|espnow` · `[POST] n message(s) -> HTTP 200` · `[CHECK] trigger=… -> HTTP 200 safe ai` · `[STATS] … uart_bad=…` ทุก 30 วิ
 - ค่าปรับได้ในหัวไฟล์: `DEMO_MODE` (ตรวจทุก 5 นาที / 6 ชม.), `TEST_MODE` (คำสั่ง Serial: `tds <ppm>`, `check`, `cup`), `TDS_DELTA` 50, `CHECK_WAIT_MS` 6000
 - State ของก๊อก: `WAIT CUP` → เห็นแก้ว 3 ครั้ง → `CHECKING` (ถาม cloud ≤ 6 วิ) → `OPEN` (≤ 8 วิ) หรือ ไม่ปลอดภัย → `REMOVE CUP`
 

@@ -1,6 +1,6 @@
 // GoGo Water — Gateway (DOIT ESP32 DEVKIT V1)
 //   tap: ultrasonic cup detection -> servo, 8 s timeout, DS18B20 water temp, OLED
-//   cloud: ESP-NOW from Node1/Node2 -> HTTPS POST /api/ingest · water check via POST /api/check
+//   cloud: Node1 over UART2 (GPIO16) + Node2 over ESP-NOW -> HTTPS POST /api/ingest · water check via POST /api/check
 // Board: "DOIT ESP32 DEVKIT V1" (esp32:esp32:esp32doit-devkit-v1) · Serial Monitor 115200 baud
 //
 // Setup: copy ../secrets.example.h to THIS folder as secrets.h and fill in the values.
@@ -11,6 +11,12 @@
 //   core 1  loop()     : ultrasonic -> state machine -> servo / 8 s timeout · DS18B20 · OLED
 //   core 0  cloudTask  : WiFi + ESP-NOW · rx queue -> POST /api/ingest · POST /api/check
 //   ESP-NOW callback --rxQueue--> cloudTask        loop --checkQueue--> cloudTask
+//   loop uartPoll()  --rxQueue--> cloudTask        (both links feed the same queue -> same handling)
+//
+// Wired link (Node1 browns out when its Wi-Fi radio starts):
+//   Node1 GPIO17 (TX) -> Gateway GPIO16 (RX2) · GND -> GND (must be shared) · 115200 8N1
+//   frame: 0xAA 0x55 | NodeMsg (40 bytes) | XOR of the 40 NodeMsg bytes
+//   bad XOR -> uart_bad++ · bad version/type/node_id -> rejected++ (same check as ESP-NOW)
 //   cloudTask writes results into `sh` (shared struct, guarded by a spinlock); loop only reads it.
 //
 // Water decision (waterSafe):
@@ -62,6 +68,9 @@ const uint32_t HTTP_TIMEOUT_MS   = 10000;
 
 // ================= Tap (from embedded_project/Gateway — pins, distances, timeout unchanged) =================
 const int TRIG = 26, ECHO = 27, SERVO_PIN = 13, LED = 2, DS_PIN = 4;
+const int UART_RX_PIN = 16, UART_TX_PIN = 17;   // Serial2 from Node1 (TX pin unused: one-way link)
+const uint32_t UART_BAUD = 115200;
+const uint32_t UART_GAP_MS = 100;               // frame stalled this long mid-way -> resync
 const int CLOSE_DEG = 30, OPEN_DEG = 180;
 const float OPEN_CM = 10.0, CLOSE_CM = 15.0;
 const int NEED_OPEN = 3;
@@ -107,11 +116,21 @@ struct Shared {
 Shared sh;
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 
-struct RxItem { NodeMsg msg; int8_t rssi; bool fake; };     // fake = TEST_MODE "tds" (never uploaded)
+// fake = TEST_MODE "tds" (never uploaded) · viaUart = came over the wire (no RSSI -> "rssi":null)
+struct RxItem { NodeMsg msg; int8_t rssi; bool fake; bool viaUart; };
 struct CheckReq { uint32_t id; const char* trigger; };     // id 0 = nobody waits for the answer
 
 QueueHandle_t rxQueue, checkQueue;
-volatile uint32_t dropped = 0, rejected = 0;
+volatile uint32_t dropped = 0, rejected = 0, uartBad = 0;
+portMUX_TYPE cntMux = portMUX_INITIALIZER_UNLOCKED;        // counters are bumped from core 0 AND core 1
+void countUp(volatile uint32_t &c) { portENTER_CRITICAL(&cntMux); c = c + 1; portEXIT_CRITICAL(&cntMux); }
+
+// Same contract check for both links (README §9.1)
+bool msgValid(const NodeMsg &m) {
+  return m.version == NODE_MSG_VERSION &&
+         (m.type == MSG_READING || m.type == MSG_LID_EVENT) &&
+         m.node_id >= 1 && m.node_id <= 32;
+}
 uint32_t reqId = 0;                                        // loop's last CHECKING request
 
 // ======================================================================
@@ -207,6 +226,44 @@ void updateOled() {
   oled.display();
 }
 
+// Node1 over UART2: byte-by-byte state machine. Only reads what is already buffered -> never waits.
+//   WAIT_AA -> WAIT_55 -> PAYLOAD (40 bytes) -> CHECKSUM -> back to WAIT_AA
+void uartPoll() {
+  enum { WAIT_AA, WAIT_55, PAYLOAD, CHECKSUM };
+  static uint8_t state = WAIT_AA, buf[sizeof(NodeMsg)], x = 0;
+  static size_t n = 0;
+  static uint32_t tLast = 0;
+
+  if (state != WAIT_AA && millis() - tLast > UART_GAP_MS) state = WAIT_AA;   // half a frame, then silence
+  while (Serial2.available()) {
+    uint8_t b = Serial2.read();
+    tLast = millis();
+    switch (state) {
+      case WAIT_AA:
+        if (b == 0xAA) state = WAIT_55;
+        break;
+      case WAIT_55:
+        state = (b == 0x55) ? PAYLOAD : (b == 0xAA ? WAIT_55 : WAIT_AA);
+        n = 0; x = 0;
+        break;
+      case PAYLOAD:
+        buf[n++] = b; x ^= b;
+        if (n == sizeof(NodeMsg)) state = CHECKSUM;
+        break;
+      case CHECKSUM: {
+        state = WAIT_AA;
+        if (b != x) { countUp(uartBad); break; }
+        RxItem it = {};
+        memcpy(&it.msg, buf, sizeof(NodeMsg));
+        if (!msgValid(it.msg)) { countUp(rejected); break; }
+        it.viaUart = true;
+        if (xQueueSend(rxQueue, &it, 0) != pdTRUE) countUp(dropped);
+        break;
+      }
+    }
+  }
+}
+
 #if TEST_MODE
 void handleCommand(char *cmd) {
   if (!strncmp(cmd, "tds ", 4)) {                 // fake Node1 reading (not uploaded)
@@ -258,15 +315,12 @@ const char* pendingTrigger = nullptr;                // delta / lid_closed
 
 // ESP-NOW receive callback — runs in the WiFi task. Validate, copy, enqueue. Never block.
 void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
-  if (len != sizeof(NodeMsg)) { rejected = rejected + 1; return; }
-  RxItem it;
+  if (len != sizeof(NodeMsg)) { countUp(rejected); return; }
+  RxItem it = {};
   memcpy(&it.msg, data, sizeof(NodeMsg));
-  if (it.msg.version != NODE_MSG_VERSION ||
-      (it.msg.type != MSG_READING && it.msg.type != MSG_LID_EVENT) ||
-      it.msg.node_id < 1 || it.msg.node_id > 32) { rejected = rejected + 1; return; }
+  if (!msgValid(it.msg)) { countUp(rejected); return; }
   it.rssi = info->rx_ctrl ? info->rx_ctrl->rssi : 0;
-  it.fake = false;
-  if (xQueueSend(rxQueue, &it, 0) != pdTRUE) dropped = dropped + 1;
+  if (xQueueSend(rxQueue, &it, 0) != pdTRUE) countUp(dropped);
 }
 
 void printMac() {
@@ -425,11 +479,15 @@ void handleRx(const RxItem &it, char *body, size_t cap, size_t &len, int &nBatch
     }
   }
 
-  Serial.printf("[RX] node=%u type=%u boot=%08lX seq=%lu TDS=%.1f ppm turb=%u mV lux=%.1f lid=%u/%lus RSSI=%d%s\n",
+  char r[8];                                      // UART has no RSSI -> "-" in the log, null in JSON
+  if (it.viaUart) snprintf(r, sizeof(r), "-"); else snprintf(r, sizeof(r), "%d", it.rssi);
+  Serial.printf("[RX] node=%u type=%u boot=%08lX seq=%lu TDS=%.1f ppm turb=%u mV lux=%.1f lid=%u/%lus RSSI=%s via=%s%s\n",
                 m.node_id, m.type, (unsigned long)m.boot_id, (unsigned long)m.seq, m.tds_ppm,
-                m.turb_mv, m.lux, m.flags & FLAG_LID_OPEN, (unsigned long)m.lid_open_s, it.rssi,
-                it.fake ? " (fake)" : "");
+                m.turb_mv, m.lux, m.flags & FLAG_LID_OPEN, (unsigned long)m.lid_open_s, r,
+                it.viaUart ? "uart" : "espnow", it.fake ? " (fake)" : "");
   if (it.fake) return;
+  if (it.viaUart) snprintf(r, sizeof(r), "null");
+  else snprintf(r, sizeof(r), "%d", constrain(it.rssi, -127, 0));
 
   portENTER_CRITICAL(&mux); float temp = sh.tempC; portEXIT_CRITICAL(&mux);
   char a[16], b[16], c[16], d[16], e[16], f[8], g[16];
@@ -438,7 +496,7 @@ void handleRx(const RxItem &it, char *body, size_t cap, size_t &len, int &nBatch
   len += snprintf(body + len, cap - len,
     "%s{\"node_id\":%u,\"type\":\"%s\",\"boot_id\":%lu,\"seq\":%lu,\"node_ts\":%lu,"
     "\"tds_mv\":%s,\"tds_ppm\":%s,\"turb_mv\":%s,\"lux\":%s,\"lid_open\":%s,\"lid_open_s\":%s,"
-    "\"temp_c\":%s,\"rssi\":%d}",
+    "\"temp_c\":%s,\"rssi\":%s}",
     nBatch ? "," : "", m.node_id, m.type == MSG_LID_EVENT ? "lid_event" : "reading",
     (unsigned long)m.boot_id, (unsigned long)m.seq, (unsigned long)m.ts_ms,
     num(a, 16, m.tds_mv == NO_MV ? NAN : m.tds_mv, 0, 0, 3300),
@@ -448,7 +506,7 @@ void handleRx(const RxItem &it, char *body, size_t cap, size_t &len, int &nBatch
     f,
     num(e, 16, (m.type == MSG_LID_EVENT && !(m.flags & FLAG_LID_OPEN)) ? (float)m.lid_open_s : NAN, 0, 0, 4e9),
     num(g, 16, temp, 2, -10, 100),
-    constrain(it.rssi, -127, 0));
+    r);
   nBatch++;
 }
 
@@ -472,10 +530,10 @@ void cloudTask(void *) {
     uint32_t now = millis();
     if (now - lastStats > STATS_EVERY_MS) {
       lastStats = now;
-      Serial.printf("[STATS] node1 rx=%lu lost=%lu · node2 rx=%lu lost=%lu · dropped=%lu rejected=%lu · "
+      Serial.printf("[STATS] node1 rx=%lu lost=%lu · node2 rx=%lu lost=%lu · dropped=%lu rejected=%lu uart_bad=%lu · "
                     "post ok=%lu fail=%lu · check ok=%lu fail=%lu · ch=%d heap=%lu\n",
                     (unsigned long)received[1], (unsigned long)lost[1], (unsigned long)received[2],
-                    (unsigned long)lost[2], (unsigned long)dropped, (unsigned long)rejected,
+                    (unsigned long)lost[2], (unsigned long)dropped, (unsigned long)rejected, (unsigned long)uartBad,
                     (unsigned long)postOk, (unsigned long)postFail, (unsigned long)checkOk,
                     (unsigned long)checkFail, WiFi.channel(), (unsigned long)ESP.getFreeHeap());
     }
@@ -540,6 +598,8 @@ void setup() {
 
   rxQueue = xQueueCreate(RX_QUEUE_LEN, sizeof(RxItem));
   checkQueue = xQueueCreate(2, sizeof(CheckReq));
+  Serial2.begin(UART_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);   // after rxQueue exists (uartPoll uses it)
+  Serial.printf("UART2 from Node1: RX GPIO%d @ %lu baud\n", UART_RX_PIN, (unsigned long)UART_BAUD);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   printMac();                                     // also printed again with the channel once WiFi is up
@@ -550,6 +610,7 @@ void setup() {
 }
 
 void loop() {
+  uartPoll();                                     // Node1 frames -> rxQueue (non-blocking)
   updateTemp();
 #if TEST_MODE
   testCommands();

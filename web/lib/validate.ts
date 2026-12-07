@@ -39,12 +39,13 @@ function validateItem(x: unknown, i: number): IngestItem | string {
   if (!isInt(o.node_ts, 0, Number.MAX_SAFE_INTEGER)) return `item ${i}: node_ts must be int ≥ 0`;
   if (o.type !== undefined && !TYPES.includes(o.type as string)) return `item ${i}: type must be reading|lid_event`;
   if (o.boot_id !== undefined && !isInt(o.boot_id, 0, 4294967295)) return `item ${i}: boot_id must be uint32`;
-  if (o.rssi !== undefined && !isInt(o.rssi, -127, 0)) return `item ${i}: rssi must be int -127–0`;
+  // rssi null = no radio link (Node1 over UART) -> column stays null
+  if (o.rssi !== undefined && o.rssi !== null && !isInt(o.rssi, -127, 0)) return `item ${i}: rssi must be int -127–0 or null`;
 
   const item: IngestItem = { node_id: o.node_id, seq: o.seq, node_ts: o.node_ts };
   if (o.type !== undefined) item.type = o.type as IngestItem["type"];
   if (o.boot_id !== undefined) item.boot_id = o.boot_id as number;
-  if (o.rssi !== undefined) item.rssi = o.rssi as number;
+  if (o.rssi !== undefined && o.rssi !== null) item.rssi = o.rssi as number;
 
   for (const [k, [ok, msg]] of Object.entries(OPTIONAL)) {
     const v = o[k];
