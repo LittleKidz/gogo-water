@@ -1,10 +1,10 @@
 // Pure helpers for the dashboard (no React, easy to explain/test).
-import type { ChartPoint, Reading } from "./types";
+import type { ChartPoint, Check, Reading } from "./types";
 
 export const TDS_LIMIT = 1000; // ppm — กรมอนามัย
-export const TDS_WARN = 900; // ppm — our own early-warning line (not from a standard)
 export const ONLINE_MS = 30_000; // node is "online" if last reading is newer than this
 export const NODE1 = 1;
+export const NODE2 = 2;
 
 export type RangeKey = "1h" | "24h" | "7d";
 export const RANGES: Record<RangeKey, { label: string; ms: number; bucketS: number }> = {
@@ -13,47 +13,68 @@ export const RANGES: Record<RangeKey, { label: string; ms: number; bucketS: numb
   "7d": { label: "7 วัน", ms: 7 * 86_400_000, bucketS: 3600 },
 };
 
-// ---------- water status (rule-based for now; AI later) ----------
+// ---------- water status = latest row of `checks` (rule + AI, see README §9.3) ----------
 export type WaterLevel = "safe" | "warning" | "unsafe" | "unknown";
+export const NO_DATA = "ไม่มีข้อมูล";
 
-export function waterStatus(latest: Reading | undefined, now: number | null) {
-  if (!latest || latest.tds_ppm == null || now == null) {
-    return { level: "unknown" as WaterLevel, reason: "ยังไม่มีข้อมูลจาก Node1" };
-  }
-  if (now - Date.parse(latest.received_at) > ONLINE_MS) {
-    return { level: "unknown" as WaterLevel, reason: "Node1 ไม่ได้ส่งข้อมูลเกิน 30 วินาที" };
-  }
-  const ppm = latest.tds_ppm;
-  if (ppm > TDS_LIMIT) return { level: "unsafe" as WaterLevel, reason: `TDS ${fmtPpm(ppm)} ppm เกินเกณฑ์ ${TDS_LIMIT} ppm` };
-  if (ppm > TDS_WARN) return { level: "warning" as WaterLevel, reason: `TDS ${fmtPpm(ppm)} ppm ใกล้เกณฑ์ ${TDS_LIMIT} ppm` };
-  return { level: "safe" as WaterLevel, reason: `TDS ต่ำกว่าเกณฑ์ ${TDS_LIMIT} ppm` };
+export const SOURCE_LABEL: Record<Check["source"], string> = { ai: "AI", rule_only: "ตามเกณฑ์" };
+export const TRIGGER_LABEL: Record<string, string> = {
+  boot: "เปิดเครื่อง",
+  periodic: "ตรวจตามรอบ",
+  lid_closed: "หลังปิดฝา",
+  lid_open: "ฝาเปิดค้าง",
+  dashboard: "สั่งจากหน้าเว็บ",
+  cup: "วางแก้ว",
+  delta: "ค่าเปลี่ยน",
+};
+export const STATUS_LABEL: Record<WaterLevel, string> = {
+  safe: "ปลอดภัย",
+  warning: "เฝ้าระวัง",
+  unsafe: "ไม่ปลอดภัย",
+  unknown: "ไม่ทราบสถานะ",
+};
+
+export function checkStatus(check: Check | undefined): { level: WaterLevel; reason: string } {
+  if (!check) return { level: "unknown", reason: "ยังไม่มีผลตรวจ" };
+  return { level: check.status, reason: check.reason || NO_DATA };
 }
 
-// ---------- packet delivery rate from seq gaps ----------
-/** readings must be one node, newest first. seq going down = node rebooted → new segment. */
+// ---------- packet delivery rate from seq gaps, per (node_id, boot_id) ----------
+/**
+ * seq restarts at 0 on every boot, so each (node_id, boot_id) is its own sequence.
+ * Rows without boot_id (before NodeMsg v2) fall back to "seq went down = new boot".
+ * readings: newest first (any order works for boot_id rows).
+ */
 export function packetDelivery(readings: Reading[]): number | null {
   if (readings.length < 2) return null;
-  const asc = [...readings].reverse();
+  const segs = new Map<string, Set<number>>();
+  let legacy = 0; // segment counter for rows without boot_id
+  let prevLegacySeq: number | null = null;
+  for (const r of [...readings].reverse()) {
+    let key: string;
+    if (r.boot_id != null) {
+      key = `${r.node_id}:${r.boot_id}`;
+    } else {
+      if (prevLegacySeq != null && r.seq < prevLegacySeq) legacy++;
+      prevLegacySeq = r.seq;
+      key = `${r.node_id}:legacy${legacy}`;
+    }
+    let set = segs.get(key);
+    if (!set) segs.set(key, (set = new Set()));
+    set.add(r.seq);
+  }
   let expected = 0;
   let received = 0;
-  let seen = new Set<number>();
-  let lo = asc[0].seq;
-  let prev = asc[0].seq;
-  const close = () => {
-    expected += Math.max(...seen) - lo + 1;
-    received += seen.size;
-  };
-  for (const r of asc) {
-    if (r.seq < prev) {
-      // seq went down → node rebooted → start a new segment
-      close();
-      seen = new Set();
-      lo = r.seq;
+  for (const set of segs.values()) {
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const s of set) {
+      if (s < lo) lo = s;
+      if (s > hi) hi = s;
     }
-    seen.add(r.seq);
-    prev = r.seq;
+    expected += hi - lo + 1;
+    received += set.size;
   }
-  close();
   return expected > 0 ? Math.min(1, received / expected) : null;
 }
 
@@ -65,6 +86,10 @@ export const fmtClock = (iso: string | number) =>
 export const fmtHM = (t: number) =>
   new Date(t).toLocaleTimeString("th-TH", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hour12: false });
 export const fmtDay = (t: number) => new Date(t).toLocaleDateString("th-TH", { timeZone: TZ, day: "numeric", month: "short" });
+
+/** Node1 talks over the UART wire → rssi is null (no radio). */
+export const fmtRssi = (r: Reading | undefined) =>
+  !r ? NO_DATA : r.rssi == null ? (r.node_id === NODE1 ? "UART (สาย)" : NO_DATA) : `${r.rssi} dBm`;
 
 export function fmtAgo(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -132,36 +157,37 @@ export function mergeIntoBuckets(
   return out;
 }
 
-// ---------- event log (derived from real readings) ----------
+// ---------- event log (derived from real rows) ----------
 export type EventItem = { t: number; text: string; tone: "info" | "ok" | "warn" | "bad" | "muted" };
 
-/** readings: newest first. Produces level changes, reconnects after a gap, and the latest reading. */
-export function deriveEvents(readings: Reading[], limit = 6): EventItem[] {
-  const asc = readings.filter((r) => r.node_id === NODE1).reverse();
-  const ev: EventItem[] = [];
-  const level = (ppm: number | null) => (ppm == null ? null : ppm > TDS_LIMIT ? "unsafe" : ppm > TDS_WARN ? "warning" : "safe");
+const CHECK_TONE: Record<Check["status"], EventItem["tone"]> = { safe: "ok", warning: "warn", unsafe: "bad" };
 
-  for (let i = 0; i < asc.length; i++) {
-    const r = asc[i];
+/** All inputs newest first. Check results, lid open/close, Node1 reconnects/reboots. */
+export function deriveEvents(node1: Reading[], node2: Reading[], checks: Check[], limit = 6): EventItem[] {
+  const ev: EventItem[] = [];
+
+  for (const c of checks) {
+    const trig = TRIGGER_LABEL[c.trigger] ?? c.trigger;
+    ev.push({ t: Date.parse(c.created_at), text: `ผลตรวจ: ${STATUS_LABEL[c.status]} (${trig} · ${SOURCE_LABEL[c.source]})`, tone: CHECK_TONE[c.status] });
+  }
+
+  for (const r of node2) {
+    if (r.type !== "lid_event" || r.lid_open == null) continue;
     const t = Date.parse(r.received_at);
+    if (r.lid_open) ev.push({ t, text: "ฝาถังถูกเปิด", tone: "warn" });
+    else ev.push({ t, text: r.lid_open_s != null ? `ปิดฝาถัง (เปิดไป ${fmtAgo(r.lid_open_s * 1000)})` : "ปิดฝาถัง", tone: "info" });
+  }
+
+  const asc = [...node1].reverse();
+  for (let i = 1; i < asc.length; i++) {
+    const r = asc[i];
     const prev = asc[i - 1];
-    if (prev) {
-      const gap = t - Date.parse(prev.received_at);
-      if (gap > ONLINE_MS) ev.push({ t, text: `Node1 กลับมาออนไลน์ (ขาดไป ${fmtAgo(gap)})`, tone: "ok" });
-      if (r.seq < prev.seq) ev.push({ t, text: "Node1 รีบูต (seq เริ่มใหม่)", tone: "muted" });
-      const a = level(prev.tds_ppm);
-      const b = level(r.tds_ppm);
-      if (a && b && a !== b && r.tds_ppm != null) {
-        const ppm = fmtPpm(r.tds_ppm);
-        if (b === "unsafe") ev.push({ t, text: `TDS เกินเกณฑ์ · ${ppm} ppm`, tone: "bad" });
-        else if (b === "warning") ev.push({ t, text: `TDS ใกล้เกณฑ์ · ${ppm} ppm`, tone: "warn" });
-        else ev.push({ t, text: `TDS กลับสู่ปกติ · ${ppm} ppm`, tone: "ok" });
-      }
-    }
+    const t = Date.parse(r.received_at);
+    const gap = t - Date.parse(prev.received_at);
+    if (gap > ONLINE_MS) ev.push({ t, text: `Node1 กลับมาออนไลน์ (ขาดไป ${fmtAgo(gap)})`, tone: "ok" });
+    const rebooted = r.boot_id != null && prev.boot_id != null ? r.boot_id !== prev.boot_id : r.seq < prev.seq;
+    if (rebooted) ev.push({ t, text: "Node1 รีบูต (boot ใหม่)", tone: "muted" });
   }
-  const latest = asc[asc.length - 1];
-  if (latest?.tds_ppm != null) {
-    ev.push({ t: Date.parse(latest.received_at), text: `Node1 ส่งค่า TDS ${fmtPpm(latest.tds_ppm)} ppm`, tone: "info" });
-  }
+
   return ev.sort((a, b) => b.t - a.t).slice(0, limit);
 }

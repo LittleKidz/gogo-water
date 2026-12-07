@@ -1,12 +1,12 @@
-import { buildPaths, fmtPpm, TDS_LIMIT, type WaterLevel } from "@/lib/dashboard";
-import type { ChartPoint } from "@/lib/types";
+import { buildPaths, fmtAgo, fmtPpm, NO_DATA, SOURCE_LABEL, STATUS_LABEL, TDS_LIMIT, TRIGGER_LABEL, type WaterLevel } from "@/lib/dashboard";
+import type { ChartPoint, Check } from "@/lib/types";
 import { Chip } from "./ui";
 
-const LEVEL: Record<WaterLevel, { label: string; box: string; soft: string; big: string; stroke: string }> = {
-  safe: { label: "ปลอดภัย", box: "bg-safe-bg border-safe-line", soft: "text-safe-soft", big: "text-safe-ink", stroke: "#34D399" },
-  warning: { label: "เฝ้าระวัง", box: "bg-warn-bg border-warn-line", soft: "text-warn-ink", big: "text-warn", stroke: "#FBBF24" },
-  unsafe: { label: "ไม่ปลอดภัย", box: "bg-danger-bg border-danger-line", soft: "text-danger-ink", big: "text-danger", stroke: "#F87171" },
-  unknown: { label: "ไม่ทราบสถานะ", box: "bg-card border-line", soft: "text-muted", big: "text-soft", stroke: "#8FA3BF" },
+const LEVEL: Record<WaterLevel, { box: string; soft: string; big: string; stroke: string }> = {
+  safe: { box: "bg-safe-bg border-safe-line", soft: "text-safe-soft", big: "text-safe-ink", stroke: "#34D399" },
+  warning: { box: "bg-warn-bg border-warn-line", soft: "text-warn-ink", big: "text-warn", stroke: "#FBBF24" },
+  unsafe: { box: "bg-danger-bg border-danger-line", soft: "text-danger-ink", big: "text-danger", stroke: "#F87171" },
+  unknown: { box: "bg-card border-line", soft: "text-muted", big: "text-soft", stroke: "#8FA3BF" },
 };
 
 function LevelIcon({ level, color }: { level: WaterLevel; color: string }) {
@@ -20,19 +20,27 @@ function LevelIcon({ level, color }: { level: WaterLevel; color: string }) {
   );
 }
 
-export function StatusCard({ level, reason }: { level: WaterLevel; reason: string }) {
+/** Latest row of `checks`: status, reason, source, trigger and how old the result is (ticks every second). */
+export function StatusCard({ check, now }: { check: Check | undefined; now: number | null }) {
+  const level: WaterLevel = check?.status ?? "unknown";
   const s = LEVEL[level];
+  const age = check && now != null ? fmtAgo(now - Date.parse(check.created_at)) : null;
   return (
     <div className={`flex flex-col gap-2.5 rounded-2xl border p-5 ${s.box}`}>
-      <div className={`flex items-center justify-between ${s.soft}`}>
-        <span className="text-sm">สถานะน้ำ</span>
-        <Chip tone="outline">ตามเกณฑ์</Chip>
+      <div className={`flex items-center justify-between gap-2 ${s.soft}`}>
+        <span className="text-sm">สถานะน้ำ (ผลตรวจล่าสุด)</span>
+        {check && <Chip tone="outline">{SOURCE_LABEL[check.source]}</Chip>}
       </div>
       <div className="flex items-center gap-2.5">
         <LevelIcon level={level} color={s.stroke} />
-        <span className={`text-[30px] font-semibold ${s.big}`}>{s.label}</span>
+        <span className={`text-[30px] font-semibold ${s.big}`}>{STATUS_LABEL[level]}</span>
       </div>
-      <p className={`m-0 text-sm ${s.soft}`}>{reason} · ผล AI จะแสดงหลังเชื่อม LLM</p>
+      <p className={`m-0 text-sm ${s.soft}`}>{check ? check.reason || NO_DATA : `ยังไม่มีผลตรวจ · ${NO_DATA}`}</p>
+      {check && (
+        <span className={`text-xs ${s.soft}`}>
+          เหตุที่ตรวจ: {TRIGGER_LABEL[check.trigger] ?? check.trigger} · ตรวจเมื่อ {age == null ? "—" : `${age}ที่แล้ว`}
+        </span>
+      )}
     </div>
   );
 }
@@ -59,18 +67,19 @@ function Sparkline({ pts, now }: { pts: ChartPoint[]; now: number }) {
   );
 }
 
-export function TdsCard({ ppm, online, spark, now }: { ppm: number | null; online: boolean; spark: ChartPoint[]; now: number | null }) {
+/** Big number = TDS of the latest sample (checks); sparkline = Node1 readings trend. */
+export function TdsCard({ ppm, spark, now }: { ppm: number | null; spark: ChartPoint[]; now: number | null }) {
   return (
     <div className="flex flex-col gap-1.5 rounded-2xl border border-line bg-card p-5">
       <div className="flex items-center justify-between">
-        <span className="text-sm text-muted">TDS · Node1</span>
-        {online ? <Chip tone="live">สด</Chip> : <Chip>ออฟไลน์</Chip>}
+        <span className="text-sm text-muted">TDS · ตัวอย่างล่าสุด</span>
+        <Chip>Node1</Chip>
       </div>
       <div className="flex items-baseline gap-1.5">
-        <span className={`font-display text-4xl font-semibold ${ppm == null ? "text-muted" : ""}`}>
-          {ppm == null ? "—" : fmtPpm(ppm)}
+        <span className={`font-display font-semibold ${ppm == null ? "text-xl text-muted" : "text-4xl"}`}>
+          {ppm == null ? NO_DATA : fmtPpm(ppm)}
         </span>
-        <span className="text-[15px] text-muted">ppm</span>
+        {ppm != null && <span className="text-[15px] text-muted">ppm</span>}
       </div>
       {now != null ? <Sparkline pts={spark} now={now} /> : <div className="h-12" />}
       <span className="text-[13px] text-muted">เกณฑ์กรมอนามัย ≤ {TDS_LIMIT} ppm</span>
@@ -78,20 +87,19 @@ export function TdsCard({ ppm, online, spark, now }: { ppm: number | null; onlin
   );
 }
 
-/** Sensor that is not wired yet. */
-export function PendingCard({ title, unit, note }: { title: string; unit: string; note: string }) {
+/** One value with a unit, or "ไม่มีข้อมูล". */
+export function ValueCard({ title, chip, value, unit, note }: { title: string; chip: string; value: string | null; unit: string; note: string }) {
   return (
     <div className="flex flex-col gap-1.5 rounded-2xl border border-line bg-card p-5">
       <div className="flex items-center justify-between">
         <span className="text-sm text-muted">{title}</span>
-        <Chip>รอเชื่อม</Chip>
+        <Chip>{chip}</Chip>
       </div>
       <div className="flex items-baseline gap-1.5">
-        <span className="font-display text-4xl font-semibold text-muted">—</span>
-        <span className="text-[15px] text-muted">{unit}</span>
+        <span className={`font-display font-semibold ${value == null ? "text-xl text-muted" : "text-4xl"}`}>{value ?? NO_DATA}</span>
+        {value != null && <span className="text-[15px] text-muted">{unit}</span>}
       </div>
-      <div className="mt-4 h-2 rounded-full bg-line" />
-      <span className="mt-2.5 text-[13px] text-muted">{note}</span>
+      <span className="mt-auto pt-2.5 text-[13px] text-muted">{note}</span>
     </div>
   );
 }

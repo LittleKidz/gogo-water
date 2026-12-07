@@ -2,13 +2,15 @@
 
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { getBrowserClient } from "@/lib/supabase/browser";
-import { mergeIntoBuckets, NODE1, RANGES, type RangeKey } from "@/lib/dashboard";
-import type { ChartPoint, Reading } from "@/lib/types";
+import { mergeIntoBuckets, NODE1, NODE2, RANGES, type RangeKey } from "@/lib/dashboard";
+import type { ChartPoint, Check, Reading } from "@/lib/types";
 
 type Bucket = ChartPoint & { n: number };
 export type LiveState = "connecting" | "live" | "offline";
 
-const LATEST_LIMIT = 300; // rows kept in memory for status / PDR / events
+const NODE1_LIMIT = 300; // Node1 rows kept in memory for status / PDR / events
+const NODE2_LIMIT = 100; // Node2 rows (lid + light, every 5 s)
+const CHECKS_LIMIT = 20; // latest water checks
 const SPARK = { ms: 3_600_000, bucketS: 120 }; // TDS card sparkline: 1 h in 2-min buckets
 
 // ---- 1-second clock as an external store (no setState inside effects) ----
@@ -45,8 +47,19 @@ async function fetchBuckets(fromMs: number, bucketS: number): Promise<Bucket[]> 
   }));
 }
 
+/** Supabase query result → rows, or throw so Promise.allSettled reports it. */
+async function rows<T>(q: PromiseLike<{ data: unknown; error: unknown }>): Promise<T[]> {
+  const { data, error } = await q;
+  if (error) throw error;
+  return (data ?? []) as T[];
+}
+
 export function useDashboardData(range: RangeKey) {
-  const [latest, setLatest] = useState<Reading[]>([]); // newest first
+  // all lists are newest first
+  const [node1, setNode1] = useState<Reading[]>([]);
+  const [node2, setNode2] = useState<Reading[]>([]);
+  const [temp, setTemp] = useState<Reading | null>(null); // newest row that has temp_c (any node)
+  const [checks, setChecks] = useState<Check[]>([]);
   const [chartState, setChartState] = useState<{ key: RangeKey; pts: Bucket[] } | null>(null);
   const [spark, setSpark] = useState<Bucket[]>([]);
   const [live, setLive] = useState<LiveState>("connecting");
@@ -55,36 +68,54 @@ export function useDashboardData(range: RangeKey) {
   // null on the server / first hydration render, then ticks every second
   const now = useSyncExternalStore(subscribeClock, getClock, getServerClock);
 
-  // initial latest rows + sparkline + realtime subscription (once)
+  // initial rows (fetched per node so a chatty node cannot push the other out) + realtime (once)
   useEffect(() => {
     const sb = getBrowserClient();
     let cancelled = false;
+    const readings = () => sb.from("readings").select("*").order("received_at", { ascending: false });
 
     (async () => {
-      const [rows, sp] = await Promise.allSettled([
-        sb.from("readings").select("*").order("received_at", { ascending: false }).limit(LATEST_LIMIT),
+      const [n1, n2, t, ch, sp] = await Promise.allSettled([
+        rows<Reading>(readings().eq("node_id", NODE1).limit(NODE1_LIMIT)),
+        rows<Reading>(readings().eq("node_id", NODE2).limit(NODE2_LIMIT)),
+        rows<Reading>(readings().not("temp_c", "is", null).limit(1)),
+        rows<Check>(sb.from("checks").select("*").order("created_at", { ascending: false }).limit(CHECKS_LIMIT)),
         fetchBuckets(Date.now() - SPARK.ms, SPARK.bucketS),
       ]);
       if (cancelled) return;
-      if (rows.status === "fulfilled" && !rows.value.error) setLatest((rows.value.data ?? []) as Reading[]);
-      else setError(report("latest readings", rows.status === "fulfilled" ? rows.value.error : rows.reason));
+      if (n1.status === "fulfilled") setNode1(n1.value);
+      else setError(report("node1 readings", n1.reason));
+      if (n2.status === "fulfilled") setNode2(n2.value);
+      else setError(report("node2 readings", n2.reason));
+      if (t.status === "fulfilled") setTemp(t.value[0] ?? null);
+      else setError(report("temperature", t.reason));
+      if (ch.status === "fulfilled") setChecks(ch.value);
+      else setError(report("checks", ch.reason));
       if (sp.status === "fulfilled") setSpark(sp.value);
       else setError(report("sparkline", sp.reason));
       setLoading(false);
     })();
 
     const channel = sb
-      .channel("readings-live")
+      .channel("dashboard-live")
       .on("postgres_changes", { event: "INSERT", schema: "public", table: "readings" }, (payload) => {
         const r = payload.new as Reading;
-        setLatest((prev) => [r, ...prev].slice(0, LATEST_LIMIT));
+        if (r.temp_c != null) setTemp(r);
+        if (r.node_id === NODE2) {
+          setNode2((prev) => [r, ...prev].slice(0, NODE2_LIMIT));
+          return;
+        }
         if (r.node_id !== NODE1) return;
+        setNode1((prev) => [r, ...prev].slice(0, NODE1_LIMIT));
         setChartState((prev) => {
           if (!prev) return prev;
           const cfg = RANGES[prev.key];
           return { key: prev.key, pts: mergeIntoBuckets(prev.pts, r, cfg.bucketS, Date.now() - cfg.ms) };
         });
         setSpark((prev) => mergeIntoBuckets(prev, r, SPARK.bucketS, Date.now() - SPARK.ms));
+      })
+      .on("postgres_changes", { event: "INSERT", schema: "public", table: "checks" }, (payload) => {
+        setChecks((prev) => [payload.new as Check, ...prev].slice(0, CHECKS_LIMIT));
       })
       .subscribe((status) => {
         if (status === "SUBSCRIBED") setLive("live");
@@ -116,5 +147,5 @@ export function useDashboardData(range: RangeKey) {
   // while a new range is loading, show nothing rather than the previous range's points
   const chart = chartState?.key === range ? chartState.pts : null;
 
-  return { latest, chart, spark, live, loading, error, now };
+  return { node1, node2, temp, checks, chart, spark, live, loading, error, now };
 }

@@ -2,62 +2,68 @@
 
 import { useMemo, useState } from "react";
 import { useDashboardData } from "@/hooks/useDashboardData";
-import { deriveEvents, fmtAgo, NODE1, ONLINE_MS, packetDelivery, waterStatus, type RangeKey } from "@/lib/dashboard";
+import { deriveEvents, fmtAgo, fmtRssi, NO_DATA, ONLINE_MS, packetDelivery, type RangeKey } from "@/lib/dashboard";
 import Sidebar from "./Sidebar";
 import Header from "./Header";
-import { PendingCard, StatusCard, TdsCard } from "./KpiCards";
+import { StatusCard, TdsCard, ValueCard } from "./KpiCards";
 import TdsChart from "./TdsChart";
 import DevicePanel, { type DeviceRow } from "./DevicePanel";
 import { EventLog, LidLightCard, MetricsCard } from "./BottomCards";
 
+const pct = (p: number | null) => (p == null ? NO_DATA : `${(p * 100).toFixed(1)}%`);
+
 export default function Dashboard() {
   const [range, setRange] = useState<RangeKey>("1h");
-  const { latest, chart, spark, live, error, now } = useDashboardData(range);
+  const { node1, node2, temp, checks, chart, spark, live, error, now } = useDashboardData(range);
 
-  const node1Rows = useMemo(() => latest.filter((r) => r.node_id === NODE1), [latest]);
-  const node1 = node1Rows[0];
-  const newest = latest[0]; // any node → proves the Gateway is posting
-  const pdr = useMemo(() => packetDelivery(node1Rows), [node1Rows]);
-  const events = useMemo(() => deriveEvents(latest), [latest]);
+  const n1 = node1[0];
+  const n2 = node2[0];
+  const check = checks[0]; // latest water check = the sample values shown on the cards
+  const lastClosed = useMemo(() => node2.find((r) => r.type === "lid_event" && r.lid_open === false && r.lid_open_s != null), [node2]);
+  const newest = [n1, n2].filter(Boolean).sort((a, b) => Date.parse(b!.received_at) - Date.parse(a!.received_at))[0]; // any node → Gateway is posting
+
+  const pdr1 = useMemo(() => packetDelivery(node1), [node1]);
+  const pdr2 = useMemo(() => packetDelivery(node2), [node2]);
+  const pdrAll = useMemo(() => packetDelivery([...node1, ...node2]), [node1, node2]);
+  const events = useMemo(() => deriveEvents(node1, node2, checks), [node1, node2, checks]);
 
   const age = (iso?: string) => (iso && now != null ? now - Date.parse(iso) : null);
-  const node1Age = age(node1?.received_at);
+  const n1Age = age(n1?.received_at);
+  const n2Age = age(n2?.received_at);
   const gwAge = age(newest?.received_at);
-  const node1Online = node1Age != null && node1Age < ONLINE_MS;
-  const gwOnline = gwAge != null && gwAge < ONLINE_MS;
-
-  const status = waterStatus(node1, now);
+  const online = (a: number | null) => a != null && a < ONLINE_MS;
+  const seen = (a: number | null) => (a == null ? NO_DATA : `${fmtAgo(a)}ที่แล้ว`);
 
   const devices: DeviceRow[] = [
     {
       name: "Node1",
-      board: "ESP32 DevKit V1",
-      sensors: "TDS · ความขุ่น (รอเชื่อม)",
+      board: "ESP32-S3 N16R8",
+      sensors: "TDS · ความขุ่น (ส่งผ่านสาย UART)",
       connected: true,
-      online: node1Online,
-      lastSeen: node1Age == null ? "—" : fmtAgo(node1Age),
-      rssi: node1?.rssi != null ? `${node1.rssi} dBm` : "—",
-      pdr: pdr == null ? "—" : `${(pdr * 100).toFixed(1)}%`,
+      online: online(n1Age),
+      lastSeen: seen(n1Age),
+      rssi: fmtRssi(n1),
+      pdr: pct(pdr1),
     },
     {
       name: "Gateway",
-      board: "ESP32-S3",
-      sensors: "อุณหภูมิน้ำ · Ultrasonic · Servo (รอเชื่อม)",
+      board: "ESP32 DevKit V1",
+      sensors: "อุณหภูมิน้ำ · Ultrasonic · Servo",
       connected: true,
-      online: gwOnline,
-      lastSeen: gwAge == null ? "—" : fmtAgo(gwAge),
+      online: online(gwAge),
+      lastSeen: seen(gwAge),
       rssi: "—",
       pdr: "—",
     },
     {
       name: "Node2",
-      board: "ESP32",
+      board: "ESP32-S3",
       sensors: "แสง (BH1750) · ฝาถัง (Hall)",
-      connected: false,
-      online: false,
-      lastSeen: "—",
-      rssi: "—",
-      pdr: "—",
+      connected: true,
+      online: online(n2Age),
+      lastSeen: seen(n2Age),
+      rssi: fmtRssi(n2),
+      pdr: pct(pdr2),
     },
   ];
 
@@ -75,10 +81,22 @@ export default function Dashboard() {
           )}
 
           <section aria-label="สถานะล่าสุด" className="grid grid-cols-[repeat(auto-fit,minmax(240px,1fr))] gap-4">
-            <StatusCard level={status.level} reason={status.reason} />
-            <TdsCard ppm={node1?.tds_ppm ?? null} online={node1Online} spark={spark} now={now} />
-            <PendingCard title="ความขุ่น · Node1" unit="NTU" note="เกณฑ์ ≤ 5 NTU (ค่าสัมพัทธ์เทียบน้ำใส)" />
-            <PendingCard title="อุณหภูมิน้ำ · Gateway" unit="°C" note="DS18B20 · ใช้ชดเชยค่า TDS" />
+            <StatusCard check={check} now={now} />
+            <TdsCard ppm={check?.tds_ppm ?? null} spark={spark} now={now} />
+            <ValueCard
+              title="ความขุ่น · ตัวอย่างล่าสุด"
+              chip="Node1"
+              value={check?.turbidity == null ? null : Math.round(check.turbidity).toString()}
+              unit="mV"
+              note="ค่าสัมพัทธ์ (แรงดันที่ขา ADC) ยังไม่ได้ปรับเทียบเป็น NTU"
+            />
+            <ValueCard
+              title="อุณหภูมิน้ำ"
+              chip="Gateway"
+              value={temp?.temp_c == null ? null : temp.temp_c.toFixed(1)}
+              unit="°C"
+              note={temp ? `DS18B20 · วัดเมื่อ ${seen(age(temp.received_at))}` : "DS18B20"}
+            />
           </section>
 
           <section className="flex flex-wrap gap-4">
@@ -88,8 +106,8 @@ export default function Dashboard() {
 
           <section className="flex flex-wrap gap-4">
             <EventLog events={events} />
-            <LidLightCard />
-            <MetricsCard pdr={pdr} />
+            <LidLightCard latest={n2} lastClosed={lastClosed} online={online(n2Age)} now={now} />
+            <MetricsCard pdr={pdrAll} />
           </section>
 
           <footer className="flex flex-wrap justify-between gap-2 pt-1 text-xs text-muted">

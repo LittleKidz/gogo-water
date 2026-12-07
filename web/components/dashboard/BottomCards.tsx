@@ -1,4 +1,5 @@
-import { fmtHM, type EventItem } from "@/lib/dashboard";
+import { fmtAgo, fmtHM, NO_DATA, type EventItem } from "@/lib/dashboard";
+import type { Reading } from "@/lib/types";
 import { Card, CardTitle, Chip, InnerTile } from "./ui";
 
 const TONE: Record<EventItem["tone"], string> = {
@@ -14,7 +15,7 @@ export function EventLog({ events }: { events: EventItem[] }) {
     <Card id="events" className="flex-[2_1_420px] gap-3">
       <CardTitle>เหตุการณ์ล่าสุด</CardTitle>
       {events.length === 0 ? (
-        <p className="m-0 py-2.5 text-sm text-muted">ยังไม่มีเหตุการณ์</p>
+        <p className="m-0 py-2.5 text-sm text-muted">{NO_DATA}</p>
       ) : (
         <ol className="m-0 flex list-none flex-col gap-1 p-0">
           {events.map((e, i) => (
@@ -30,18 +31,26 @@ export function EventLog({ events }: { events: EventItem[] }) {
   );
 }
 
-export function LidLightCard() {
+/**
+ * Node2: lid + light. latest = newest Node2 row (lid state is in every row's flags),
+ * lastClosed = newest lid_event with lid_open_s (how long the lid was open last time).
+ */
+export function LidLightCard({ latest, lastClosed, online, now }: { latest?: Reading; lastClosed?: Reading; online: boolean; now: number | null }) {
+  const lid = latest?.lid_open == null ? null : latest.lid_open ? "เปิด" : "ปิด";
+  const lux = latest?.lux == null ? null : `${Math.round(latest.lux).toLocaleString("th-TH")} lux`;
+  const openS = lastClosed?.lid_open_s == null ? null : fmtAgo(lastClosed.lid_open_s * 1000);
+  const age = latest && now != null ? `${fmtAgo(now - Date.parse(latest.received_at))}ที่แล้ว` : null;
   return (
     <Card className="flex-[1_1_280px] gap-3.5">
       <div className="flex items-center justify-between">
         <CardTitle>ฝาถัง · แสง</CardTitle>
-        <Chip>Node2 · รอเชื่อม</Chip>
+        <Chip tone={online ? "live" : "pending"}>Node2 · {online ? "สด" : "ออฟไลน์"}</Chip>
       </div>
       <div className="grid grid-cols-2 gap-2.5">
-        <InnerTile label="ฝาถัง" value="—" />
-        <InnerTile label="แสง" value="— lux" />
-        <InnerTile label="อายุน้ำ" value="— ชม." />
-        <InnerTile label="แสงสะสม" value="— lux·ชม." />
+        <InnerTile label="ฝาถัง" value={lid} />
+        <InnerTile label="แสงล่าสุด" value={lux} />
+        <InnerTile label="ฝาเปิดครั้งล่าสุดนาน" value={openS} />
+        <InnerTile label="อัปเดตเมื่อ" value={age} />
       </div>
     </Card>
   );
@@ -80,7 +89,7 @@ export function MetricsCard({ pdr }: { pdr: number | null }) {
         <Ring label="AI accuracy" pct={null} value="—" />
       </div>
       <span className="text-xs text-muted">
-        Packet delivery คำนวณจาก seq ของ Node1 (300 แพ็กเก็ตล่าสุด) · Latency, Uptime, AI: รอเชื่อม
+        Packet delivery คำนวณจาก seq แยกตาม (node_id, boot_id) ของ Node1 + Node2 · Uptime, AI accuracy: ยังไม่มีข้อมูล
       </span>
     </Card>
   );

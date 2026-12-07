@@ -36,11 +36,12 @@ export function StatusBadge({ online, label }: { online: boolean; label?: string
   );
 }
 
-export function InnerTile({ label, value }: { label: string; value: string }) {
+/** value null → "ไม่มีข้อมูล" in muted text. */
+export function InnerTile({ label, value }: { label: string; value: string | null }) {
   return (
     <div className="flex flex-col gap-1 rounded-xl border border-line bg-inner p-3.5">
       <span className="text-xs text-muted">{label}</span>
-      <span className="text-xl font-semibold text-muted">{value}</span>
+      <span className={value == null ? "text-base font-semibold text-muted" : "text-xl font-semibold"}>{value ?? "ไม่มีข้อมูล"}</span>
     </div>
   );
 }
