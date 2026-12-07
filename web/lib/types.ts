@@ -53,5 +53,6 @@ export type IngestItem = {
   rssi?: number;
 };
 
-// One point of the history chart (from readings_bucketed RPC).
+// One point of the TDS card sparkline: t = index of the check (0 = oldest), ppm = its sample TDS.
+// The history chart uses HistoryPoint (lib/dashboard.ts) built from `checks`.
 export type ChartPoint = { t: number; ppm: number };
