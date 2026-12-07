@@ -169,7 +169,8 @@ float readCM() {
   digitalWrite(TRIG, LOW); delayMicroseconds(2);
   digitalWrite(TRIG, HIGH); delayMicroseconds(10); digitalWrite(TRIG, LOW);
   unsigned long us = pulseIn(ECHO, HIGH, 25000);
-  return us ? us / 58.0 : -1;
+  float cm = us / 58.0;
+  return (us && cm >= 2.0) ? cm : -1;   // < 2 cm = noise (HC-SR04 min range ~2 cm)
 }
 
 float readDist() {                        // TEST_MODE "cup" overrides the sensor for a while
@@ -753,15 +754,17 @@ void cloudTask(void *) {
 void setup() {
   Serial.begin(115200);
   pinMode(TRIG, OUTPUT); pinMode(ECHO, INPUT); pinMode(LED, OUTPUT);
+
+  Wire.begin(21, 22); Wire.setClock(400000);
+  delay(200);   // let the OLED power up (wall charger rises slowly)
+  for (int i = 0; i < 5 && !(oledOk = oled.begin(SSD1306_SWITCHCAPVCC, 0x3C)); i++) delay(200);
+  Serial.println(oledOk ? "OLED OK" : "OLED not found (skip)");
+  if (oledOk) oled.setTextColor(SSD1306_WHITE);
+
   s.attach(SERVO_PIN, 500, 2400); s.write(CLOSE_DEG);
 
   ds.begin(); ds.setWaitForConversion(false);
   ds.requestTemperatures(); tTemp = millis();
-
-  Wire.begin(21, 22); Wire.setClock(400000);
-  oledOk = oled.begin(SSD1306_SWITCHCAPVCC, 0x3C);
-  Serial.println(oledOk ? "OLED OK" : "OLED not found (skip)");
-  if (oledOk) oled.setTextColor(SSD1306_WHITE);
 
   checkUrl = API_URL;
   if (checkUrl.endsWith("/api/ingest")) checkUrl.replace("/api/ingest", "/api/check");
