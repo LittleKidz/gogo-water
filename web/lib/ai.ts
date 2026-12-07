@@ -54,7 +54,7 @@ const MAX_TOKENS = 300; // answer is a tiny JSON — cap it so a rambling model 
 // so the warnings below still hold when the AI is down; the AI adds judgment and wording on top.
 const systemPrompt = (lidWarnS: number) => `คุณคือระบบคัดกรองคุณภาพน้ำดื่มเบื้องต้นของตู้กดน้ำ GoGo Water
 - เป็นการคัดกรองจากเซนเซอร์เท่านั้น ไม่ได้ตรวจเชื้อโรคหรือโลหะหนัก อย่าอ้างว่าน้ำปลอดเชื้อ
-- tds_ppm: ปริมาณสารละลาย (ppm), เกิน ${TDS_LIMIT_PPM} ถือว่าไม่ควรดื่ม (ประกาศ สธ. ฉบับที่ 61 + มอก.257-2549: ไม่เกิน 500 มก./ล.)
+- tds_ppm: ปริมาณสารละลาย (ppm), เกิน ${TDS_LIMIT_PPM} ถือว่าไม่ควรดื่ม (เกณฑ์ของตู้นี้ เข้มกว่าประกาศ สธ. ฉบับที่ 61 ที่ 500 มก./ล.)
 - turbidity: แรงดัน (mV) ดิบจากเซนเซอร์ความขุ่นที่ยังไม่สอบเทียบ ไม่รู้ว่าค่ามากแปลว่าใสหรือขุ่น
   ห้ามตัดสินจากค่า turbidity ตัวเดียว และห้ามใช้ค่านี้เป็นเหตุผลว่าน้ำขุ่นหรือไม่ปลอดภัย
 - temp_c: อุณหภูมิน้ำ (°C)

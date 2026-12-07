@@ -83,7 +83,7 @@ export function TdsCard({ ppm, spark, now }: { ppm: number | null; spark: ChartP
         {ppm != null && <span className="text-[15px] text-muted">ppm</span>}
       </div>
       {now != null ? <Sparkline pts={spark} /> : <div className="h-12" />}
-      <span className="text-[13px] text-muted">เกณฑ์ ประกาศ สธ. ฉบับที่ 61 ≤ {TDS_LIMIT_PPM} ppm</span>
+      <span className="text-[13px] text-muted">เกณฑ์ ≤ {TDS_LIMIT_PPM} ppm (เข้มกว่าประกาศ สธ. ที่ 500)</span>
     </div>
   );
 }

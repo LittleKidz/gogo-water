@@ -1,9 +1,9 @@
 // Pure helpers for the dashboard (no React, easy to explain/test).
 import type { ChartPoint, Check, Reading } from "./types";
 
-// ppm — ประกาศ สธ. ฉบับที่ 61 (น้ำบริโภคในภาชนะบรรจุที่ปิดสนิท) + มอก.257-2549: ไม่เกิน 500 มก./ล.
+// ppm — stricter than ประกาศ สธ. ฉบับที่ 61 + มอก.257-2549 (ไม่เกิน 500 มก./ล.) because our probe reads low.
 // The only place the dashboard keeps this number — keep equal to TDS_LIMIT_PPM in lib/checkValidate.ts (API rule).
-export const TDS_LIMIT_PPM = 500;
+export const TDS_LIMIT_PPM = 300;
 export const ONLINE_MS = 30_000; // node is "online" if last reading is newer than this
 export const NODE1 = 1;
 export const NODE2 = 2;

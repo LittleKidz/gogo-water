@@ -61,8 +61,9 @@ export type Status = "safe" | "warning" | "unsafe";
 export const STATUSES: readonly Status[] = ["safe", "warning", "unsafe"];
 const RANK: Record<Status, number> = { safe: 0, warning: 1, unsafe: 2 };
 
-// ประกาศ สธ. ฉบับที่ 61 (น้ำบริโภคในภาชนะบรรจุที่ปิดสนิท) + มอก.257-2549: ≤ 500 มก./ล. (Total Solids)
-export const TDS_LIMIT_PPM = 500;
+// Stricter than ประกาศ สธ. ฉบับที่ 61 + มอก.257-2549 (≤ 500 มก./ล.): our probe sits in a draining chamber and
+// reads low, so the team chose 300. Keep equal to TDS_LIMIT in the Gateway firmware and lib/dashboard.ts.
+export const TDS_LIMIT_PPM = 300;
 
 /** The worse of two statuses (safe < warning < unsafe). */
 export const worse = (a: Status, b: Status): Status => (RANK[a] >= RANK[b] ? a : b);

@@ -23,7 +23,9 @@
 // a drain hole, so it is dry most of the time -> Node1 values mean something ONLY right after we let some
 // water run into it. Every check therefore starts with a sample:
 //   SAMPLING : no cup -> servo open SAMPLE_OPEN_MS -> close -> wait SAMPLE_SETTLE_MS
-//              -> sample = latest Node1 value received AFTER the servo closed (none -> sample failed)
+//              -> sample = HIGHEST Node1 value from tap open to the end of the settle time: the chamber drains,
+//                 so later values are read with the probe half dry and come out low
+//                 (no Node1 value AFTER the servo closed -> sample failed)
 //              ultrasonic ignored while sampling: the sample stream is in its view (a cup gets <= 2 s of sample water)
 //              lid opens while the tap is open -> tap closes, sample cancelled, restarts after the lid closes
 //   CHECKING : cloudTask POSTs /api/check with the sample -> result stored in sh
@@ -69,7 +71,8 @@ const uint32_t SAMPLE_OPEN_MS    = 2000;               // servo open: water runs
 const uint32_t SAMPLE_SETTLE_MS  = 6000;               // after closing: wait for a Node1 reading of the sample
 const uint32_t BOOT_DELAY_MS     = 5000;               // first (boot) sample no earlier than this after boot
 const uint32_t LID_WAIT_MS       = 15000;              // boot sample waits this much longer for Node2 (lid state)
-const float    TDS_LIMIT         = 500.0;              // local rule (ppm) · ประกาศ สธ. ฉบับที่ 61 + มอก.257-2549: ≤ 500 มก./ล.
+const float    TDS_LIMIT         = 300.0;              // local rule (ppm) — keep equal to TDS_LIMIT_PPM in web/lib/checkValidate.ts
+                                                       // stricter than ประกาศ สธ. ฉบับที่ 61 (≤ 500 มก./ล.): our probe reads low
 const uint32_t CHECK_WAIT_MS     = 30000;              // CHECKING: loop shows CHECKING at most this long
 const uint32_t CHECK_RETRY_MS    = 60000;              // after a failed sample/check, retry sooner than the interval
 const uint32_t LID_MIN_OPEN_S    = 2;                  // shorter = lid bounce -> ignored completely
@@ -124,6 +127,11 @@ struct Shared {
   float    tdsPpm  = NAN;
   float    turbMv  = NAN;
   uint32_t tdsAt   = 0;        // 0 = never
+  // highest Node1 TDS since the current sample's tap opened (+ turbidity of that reading).
+  // The chamber drains through its hole, so the LAST reading is taken with the probe half dry and reads low.
+  bool     peakOn   = false;
+  float    peakTds  = NAN;
+  float    peakTurb = NAN;
   // gateway water temperature (written by loop)
   float    tempC   = NAN;
   // last sample result (written by cloudTask when a round finishes; cleared when the lid opens >= 2 s)
@@ -152,6 +160,16 @@ portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 struct RxItem { NodeMsg msg; int8_t rssi; bool viaUart; };
 // loop -> cloudTask: the sample of round `id` (sampleOk false = no Node1 value after closing the tap)
 struct CheckReq { uint32_t id; const char* trigger; float tds; float turb; uint32_t epoch; bool sampleOk; };
+
+// One Node1 reading (call inside portENTER_CRITICAL): latest value, and the sample's peak while sampling.
+// Below the structs on purpose: Arduino puts its auto-prototypes before the first function.
+void noteNode1(float tds, float turb, uint32_t now) {
+  if (!isnan(tds)) {
+    sh.tdsPpm = tds; sh.tdsAt = now;
+    if (sh.peakOn && (isnan(sh.peakTds) || tds > sh.peakTds)) { sh.peakTds = tds; sh.peakTurb = turb; }
+  }
+  if (!isnan(turb)) sh.turbMv = turb;
+}
 
 QueueHandle_t rxQueue, checkQueue;
 volatile uint32_t dropped = 0, rejected = 0, uartBad = 0;
@@ -232,6 +250,7 @@ void maybeStartSampling() {
   portEXIT_CRITICAL(&mux);
   if (id == sentReqId || lid) return;
   curReqId = id; curTrig = trig; curEpoch = epoch;
+  portENTER_CRITICAL(&mux); sh.peakOn = true; sh.peakTds = NAN; sh.peakTurb = NAN; portEXIT_CRITICAL(&mux);
   s.write(OPEN_DEG); tMove = tPhase = millis(); samplePhase = 0; hits = 0; hist = 0; st = SAMPLING;
   Serial.printf("SAMPLING (%s) req=%lu: tap open %lu ms\n", trig, (unsigned long)id, (unsigned long)SAMPLE_OPEN_MS);
 }
@@ -239,9 +258,10 @@ void maybeStartSampling() {
 // settle time is over: pick the sample and hand it to cloudTask
 void finishSample() {
   portENTER_CRITICAL(&mux);
-  float tds = sh.tdsPpm, turb = sh.turbMv; uint32_t at = sh.tdsAt;
+  float tds = sh.peakTds, turb = sh.peakTurb; uint32_t at = sh.tdsAt;   // peak, not the last (half-drained) value
+  sh.peakOn = false;
   portEXIT_CRITICAL(&mux);
-  bool ok = at && (int32_t)(at - servoClosedAt) >= 0 && !isnan(tds);   // received AFTER the tap closed
+  bool ok = at && (int32_t)(at - servoClosedAt) >= 0 && !isnan(tds);   // Node1 still sending AFTER the tap closed
   if (!ok) { tds = NAN; turb = NAN; }
   bool fake = !isnan(fakeTds);
   if (fake) { tds = fakeTds; ok = true; fakeTds = NAN; }
@@ -334,8 +354,7 @@ void uartPoll() {
         if (!msgValid(it.msg)) { countUp(rejected); break; }
         if (it.msg.node_id == 1 && it.msg.type == MSG_READING) {
           portENTER_CRITICAL(&mux);
-          if (!isnan(it.msg.tds_ppm)) { sh.tdsPpm = it.msg.tds_ppm; sh.tdsAt = millis(); }
-          if (it.msg.turb_mv != NO_MV) sh.turbMv = it.msg.turb_mv;
+          noteNode1(it.msg.tds_ppm, it.msg.turb_mv != NO_MV ? (float)it.msg.turb_mv : NAN, millis());
           portEXIT_CRITICAL(&mux);
         }
         it.viaUart = true;
@@ -628,8 +647,7 @@ void handleRx(const RxItem &it, char *body, size_t cap, size_t &len, int &nBatch
 
   if (m.node_id == 1 && m.type == MSG_READING && !it.viaUart) {   // Node1 over ESP-NOW (UART: done in uartPoll)
     portENTER_CRITICAL(&mux);
-    if (!isnan(m.tds_ppm)) { sh.tdsPpm = m.tds_ppm; sh.tdsAt = now; }
-    if (m.turb_mv != NO_MV) sh.turbMv = m.turb_mv;
+    noteNode1(m.tds_ppm, m.turb_mv != NO_MV ? (float)m.turb_mv : NAN, now);
     portEXIT_CRITICAL(&mux);
   }
   if (m.node_id == 2) {
