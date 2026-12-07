@@ -54,10 +54,10 @@ GoGo Water เป็น**ระบบคัดกรองน้ำดื่ม�
 - **Node → Gateway:** ESP-NOW, ข้อความแบบ `NodeMsg v2` (40 byte) จาก [`firmware/common/node_msg.h`](firmware/common/node_msg.h)
 - **ESP-NOW ต้องอยู่ channel เดียวกับ hotspot 2.4 GHz** ที่ Gateway ต่ออยู่ → Node ต้อง scan หา SSID ของ hotspot แล้วใช้ channel นั้น
 - **Gateway → Cloud:** HTTPS (ตรวจ certificate ด้วย root CA) + `Authorization: Bearer <DEVICE_TOKEN>`
-- **`/api/check`** = กฎ (TDS > 1000 ppm → unsafe) + Gemini → ผลสุดท้าย = **อันที่แย่กว่า** (AI เข้มขึ้นได้ แต่ผ่อนกฎไม่ได้)
+- **`/api/check`** = กฎ (TDS > 500 ppm → unsafe · ประกาศ สธ. ฉบับที่ 61 + มอก.257-2549: ≤ 500 มก./ล.) + Gemini → ผลสุดท้าย = **อันที่แย่กว่า** (AI เข้มขึ้นได้ แต่ผ่อนกฎไม่ได้)
 - **ห้องวัด:** เซนเซอร์ TDS/ความขุ่นอยู่ในห้องวัดใต้ตะแกรงวางแก้ว (มีรูก้น น้ำไหลออกจนแห้ง) → ค่าจาก Node1 มีความหมายเฉพาะช่วงหลังปล่อยน้ำตัวอย่างลงมา → **ทุกการตรวจต้องเก็บตัวอย่างก่อน** (servo เปิด 2 วิ → ปิด → รอ 6 วิ → ใช้ค่า Node1 ที่มาหลังปิด servo)
-- **ตรวจเมื่อ (trigger):** `boot` (5 วิหลังบูต + Wi-Fi ต่อได้) · `periodic` (DEMO 2 นาที / จริง 6 ชม.) · `lid_closed` (ปิดฝาหลังเปิด ≥ 2 วิ) — 3 อันนี้**เก็บตัวอย่างก่อน** · `lid_open` (ฝาเปิดค้าง ≥ 60 วิ, ไม่เก็บตัวอย่าง ใช้ค่าตัวอย่างล่าสุด) · `dashboard` (ภายหลัง) · `cup` / `delta` เลิกใช้แล้ว (ดู §13)
-- Gateway เปิดก๊อกเมื่อวางแก้ว (ไม่ถาม cloud ตอนวางแก้ว): ผลตัวอย่างล่าสุดอายุ < 5 นาที **และ** ไม่ใช่ `unsafe` **และ** TDS ของตัวอย่าง ≤ 1000 ppm **และ** ฝาไม่ได้เปิดค้าง · cloud ล่มตอนตรวจตัวอย่าง → ใช้กฎในเครื่องกับ TDS ของตัวอย่าง (ไม่มีตัวอย่าง = ไม่เปิด)
+- **ตรวจเมื่อ (trigger):** `boot` (5 วิหลังบูต + Wi-Fi ต่อได้ + รู้สถานะฝาจาก Node2 แล้ว — Node2 ไม่มาใน 15 วิ → เก็บเลย, log `[LID] unknown (no Node2)`) · `periodic` (DEMO 2 นาที / จริง 6 ชม.) · `lid_closed` (ปิดฝาหลังเปิด ≥ 2 วิ) — 3 อันนี้**เก็บตัวอย่างก่อน** · `lid_open` (ฝาเปิดค้าง ≥ 60 วิ, ไม่เก็บตัวอย่าง ใช้ค่าตัวอย่างล่าสุด) · `dashboard` (ภายหลัง) · `cup` / `delta` เลิกใช้แล้ว (ดู §13) · ฝาเปิดระหว่างก๊อกปล่อยน้ำตัวอย่าง → ปิดก๊อกทันที ยกเลิกรอบนั้น แล้วเก็บใหม่หลังปิดฝา
+- Gateway เปิดก๊อกเมื่อวางแก้ว (ไม่ถาม cloud ตอนวางแก้ว): ผลตัวอย่างล่าสุดอายุ < 5 นาที **และ** ไม่ใช่ `unsafe` **และ** TDS ของตัวอย่าง ≤ 500 ppm **และ** ฝาไม่ได้เปิดค้าง · cloud ล่มตอนตรวจตัวอย่าง → ใช้กฎในเครื่องกับ TDS ของตัวอย่าง (ไม่มีตัวอย่าง = ไม่เปิด)
 
 ## 3. บอร์ด / เซนเซอร์ / ขา
 
@@ -268,7 +268,9 @@ Header เหมือน `/api/ingest` · ทุกค่าตัวเลข�
 ```
 - `status`: `safe` \| `warning` \| `unsafe` — **Gateway: `unsafe` → ไม่เปิดน้ำ · `safe`/`warning` → เปิดได้** (warning ขึ้นเตือนบน OLED)
 - `source`: `ai` (Gemini ตอบ) \| `rule_only` (AI ล่ม/ช้าเกิน 5 วิ → ใช้กฎอย่างเดียว, `reason` ขึ้นต้น `AI offline:`)
-- กฎ: `tds_ppm > 1000` → unsafe · `tds_ppm` เป็น null → warning · อื่น ๆ → safe · ผลสุดท้าย = แย่กว่าระหว่าง AI กับกฎ
+- กฎ: `tds_ppm > 500` → unsafe (ประกาศ สธ. ฉบับที่ 61 + มอก.257-2549) · `tds_ppm` เป็น null → warning · อื่น ๆ → safe · ผลสุดท้าย = แย่กว่าระหว่าง AI กับกฎ
+- **ประวัติ:** ก่อนถาม Gemini, server ดึง `checks` ล่าสุด 5 แถวของ node เดียวกัน (`tds_ppm` ไม่ null, ไม่รวม trigger `lid_open`, timeout 1.5 วิ · error → ประวัติว่าง แล้วตรวจต่อ) → ส่งเป็นตาราง (เก่า→ใหม่) + `baseline_tds` = median
+  - TDS ต่างจาก baseline เกิน 50% **และ** เกิน 100 ppm หรือขึ้นติดกัน ≥ 3 ครั้ง → Gemini ตอบ warning พร้อมตัวเลข — ไม่มีวัน unsafe เพราะแนวโน้ม (prompt เท่านั้น, AI offline = ไม่มีผล) · เกณฑ์เป็นค่าตั้งต้น ปรับตาม noise จริงของ Node1
 - **ค่าจาก Node2 ที่ server หาเอง** (Gateway ไม่ต้องส่ง, ห้ามส่งมาใน body): ก่อนถาม Gemini, server อ่านตาราง `readings` ของ `node_id = 2` (timeout 1.5 วิ · error = null แล้วตรวจต่อ)
   - `light_lux` = lux ล่าสุดที่ไม่เก่ากว่า 60 วิ · เกิน 1000 → Gemini ตอบ warning (แสงแรง) — ไม่มีวัน unsafe เพราะแสง
 - **ฝา:** Gateway จับเวลาเอง แล้วส่ง trigger `lid_open` + `lid_open_s` · `lid_open_s` เกิน `LID_OPEN_WARN_S` (env, default 60) → Gemini ตอบ warning และ reason บอกว่าฝาเปิดค้างนาน — ไม่มีวัน unsafe เพราะฝา · `lid_closed` ตัดสินจากตัวอย่างหลังปิดฝา ไม่เตือนเพราะฝาอย่างเดียว
@@ -375,7 +377,7 @@ npm run dev          # http://localhost:3000
 - อ่าน `readings` + `checks` ด้วย publishable key · subscribe realtime `INSERT` ของทั้งสองตาราง
 - `hooks/useDashboardData.ts` ดึง**แยกตาม node** (กัน Node2 ที่ส่งบ่อยดันแถวของ Node1 หลุด): Node1 300 แถว · Node2 100 แถว · แถวล่าสุดที่มี `temp_c` · `checks` 20 แถว
   - realtime: `readings` INSERT (แยกเก็บตาม `node_id`) + `checks` INSERT → การ์ดผลตรวจเปลี่ยนเองไม่ต้องรีเฟรช
-  - กราฟ TDS ใช้ RPC `readings_bucketed` (node 1)
+  - กราฟย้อนหลังใช้ `checks` (TDS / ความขุ่น / อุณหภูมิ · ไม่รวม trigger `lid_open` · สูงสุด 1000 แถวล่าสุดของช่วง) · RPC `readings_bucketed` ไม่ได้ใช้แล้ว
 - **TDS / ความขุ่นบนการ์ด = ค่าของน้ำตัวอย่าง** จาก `checks` แถวล่าสุด ไม่ใช่ `readings` (ห้องวัดแห้งระหว่างรอบ → ค่าใน `readings` มีความหมายแค่ตอนเก็บตัวอย่าง)
 - หน้าเดียว ไม่มี sidebar · ไม่มีค่า → แสดง "ไม่มีข้อมูล"
 
@@ -384,7 +386,8 @@ npm run dev          # http://localhost:3000
 |---|---|---|
 | สถานะน้ำ | `checks` แถวล่าสุด: `status`, `reason`, `source` (`ai` → "AI", `rule_only` → "ตามเกณฑ์"), `trigger` (ภาษาไทย), อายุผล (นับจาก `created_at`) | — |
 | TDS card (ตัวเลข) | `checks.tds_ppm` แถวล่าสุด | — |
-| TDS sparkline, กราฟ TDS | `readings.tds_ppm` | `node_id = 1` และ `tds_ppm` ไม่ null |
+| TDS sparkline | `checks.tds_ppm` 12 ครั้งล่าสุด | `tds_ppm` ไม่ null, ไม่รวม `lid_open` |
+| กราฟผลตรวจย้อนหลัง (3 แท็บ) | `checks`: `tds_ppm` (เส้นเกณฑ์ 500), `turbidity` (mV สัมพัทธ์), `temp_c` · จุดสีตาม `status` · null = เส้นขาด | ช่วงที่เลือก, ไม่รวม `lid_open` |
 | ความขุ่น | `checks.turbidity` แถวล่าสุด — **mV สัมพัทธ์** (ยังไม่ได้ปรับเทียบเป็น NTU) | — |
 | อุณหภูมิน้ำ | `readings.temp_c` ล่าสุด | ทุก node (Gateway ใส่ให้) และ `temp_c` ไม่ null |
 | ฝาถัง · แสง | `readings.lid_open`, `lux` ล่าสุด · `lid_open_s` ของ `lid_event` ปิดฝาล่าสุด | `node_id = 2` |
