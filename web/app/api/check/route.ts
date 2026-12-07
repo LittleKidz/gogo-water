@@ -1,11 +1,11 @@
 import { after } from "next/server";
 import { json, readDeviceJson } from "@/lib/auth";
 import { type CheckInput, rank, ruleCheck, validateCheck, worse } from "@/lib/checkValidate";
-import { askGemini, type HistoryRow, MAX_REASON } from "@/lib/gemini";
+import { askAI, type HistoryRow, MAX_REASON } from "@/lib/ai";
 import { notifyLidOpen, notifyLight, notifyUnsafe } from "@/lib/line";
 import { getAdminClient } from "@/lib/supabase/server";
 
-// Strong light alert threshold — keep equal to the "light_lux > 1000 → warning" rule in the gemini.ts prompt.
+// Strong light alert threshold — keep equal to the "light_lux > 1000 → warning" rule in the ai.ts prompt.
 const LIGHT_ALERT_LUX = 1000;
 
 // Node2 (BH1750) light, looked up server-side from `readings` — no firmware change needed.
@@ -48,7 +48,7 @@ async function node2Context(): Promise<Node2Context> {
   }
 }
 
-// Recent checks of the same node → Gemini compares the current sample with a baseline / trend.
+// Recent checks of the same node → the AI compares the current sample with a baseline / trend.
 const HISTORY_LIMIT = 5;
 const HISTORY_TIMEOUT_MS = 1500;
 
@@ -135,7 +135,7 @@ async function sendLineAlerts(p: {
 
 /**
  * POST /api/check — Gateway asks whether the water is safe to dispense.
- * Rule always runs; Gemini adds context. Final = the worse of the two (AI can only be stricter).
+ * Rule always runs; the AI (OpenRouter) adds context. Final = the worse of the two (AI can only be stricter).
  * Response: { status, reason, source: "ai" | "rule_only", check_id }
  */
 export async function POST(request: Request) {
@@ -151,7 +151,7 @@ export async function POST(request: Request) {
   const [node2, history] = await Promise.all([node2Context(), checkHistory(input.node_id)]);
 
   const t0 = Date.now();
-  const ai = await askGemini({ ...input, ...node2 }, history);
+  const ai = await askAI({ ...input, ...node2 }, history);
   const aiLatency = Date.now() - t0;
 
   let status = rule.status;

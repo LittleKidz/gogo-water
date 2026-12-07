@@ -33,7 +33,7 @@ GoGo Water เป็น**ระบบคัดกรองน้ำดื่ม�
 
 - ตรวจ**น้ำตัวอย่างใน "ห้องวัด" ที่แยกออกมา** — เซนเซอร์ไม่ได้แช่อยู่ในน้ำที่คนดื่ม
 - วัด TDS (สารละลายรวม), ความขุ่น, อุณหภูมิ + ดูว่าฝาถังเปิดนานไหม / โดนแสงแค่ไหน
-- ส่งค่าขึ้น cloud → **กฎตายตัว + Gemini** ตัดสินว่า `safe` / `warning` / `unsafe`
+- ส่งค่าขึ้น cloud → **กฎตายตัว + AI** ตัดสินว่า `safe` / `warning` / `unsafe`
 - ก๊อก (servo ดึงเชือก) **เปิดให้เฉพาะเมื่อปลอดภัย** และปิดเองเมื่อยกแก้วออกหรือครบ 8 วินาที
 - ทุกค่าเก็บใน Supabase และแสดงบน dashboard แบบ realtime
 
@@ -44,7 +44,7 @@ GoGo Water เป็น**ระบบคัดกรองน้ำดื่ม�
  TDS + ความขุ่น   ──ESP-NOW──┐     ┌─────────────────────────────┐
                             ├──►  │ core 0: cloudTask            │ ─HTTPS + Bearer token─► Vercel (Next.js)
  Node2 (ESP32-S3)            │     │   รับ ESP-NOW → /api/ingest   │                         ├─ POST /api/ingest → Supabase.readings
- Hall (ฝา) + BH1750 ──ESP-NOW┘     │   ถาม /api/check              │ ◄── {status, reason} ── ├─ POST /api/check  → กฎ + Gemini → Supabase.checks
+ Hall (ฝา) + BH1750 ──ESP-NOW┘     │   ถาม /api/check              │ ◄── {status, reason} ── ├─ POST /api/check  → กฎ + AI → Supabase.checks
                                   │ core 1: loop()               │                         └─ Dashboard (realtime จาก Supabase)
                                   │   HC-SR04P → servo → ก๊อก     │
                                   │   DS18B20 · OLED             │
@@ -54,7 +54,7 @@ GoGo Water เป็น**ระบบคัดกรองน้ำดื่ม�
 - **Node → Gateway:** ESP-NOW, ข้อความแบบ `NodeMsg v2` (40 byte) จาก [`firmware/common/node_msg.h`](firmware/common/node_msg.h)
 - **ESP-NOW ต้องอยู่ channel เดียวกับ hotspot 2.4 GHz** ที่ Gateway ต่ออยู่ → Node ต้อง scan หา SSID ของ hotspot แล้วใช้ channel นั้น
 - **Gateway → Cloud:** HTTPS (ตรวจ certificate ด้วย root CA) + `Authorization: Bearer <DEVICE_TOKEN>`
-- **`/api/check`** = กฎ (TDS > 500 ppm → unsafe · ประกาศ สธ. ฉบับที่ 61 + มอก.257-2549: ≤ 500 มก./ล.) + Gemini → ผลสุดท้าย = **อันที่แย่กว่า** (AI เข้มขึ้นได้ แต่ผ่อนกฎไม่ได้)
+- **`/api/check`** = กฎ (TDS > 500 ppm → unsafe · ประกาศ สธ. ฉบับที่ 61 + มอก.257-2549: ≤ 500 มก./ล.) + AI → ผลสุดท้าย = **อันที่แย่กว่า** (AI เข้มขึ้นได้ แต่ผ่อนกฎไม่ได้)
 - **ห้องวัด:** เซนเซอร์ TDS/ความขุ่นอยู่ในห้องวัดใต้ตะแกรงวางแก้ว (มีรูก้น น้ำไหลออกจนแห้ง) → ค่าจาก Node1 มีความหมายเฉพาะช่วงหลังปล่อยน้ำตัวอย่างลงมา → **ทุกการตรวจต้องเก็บตัวอย่างก่อน** (servo เปิด 2 วิ → ปิด → รอ 6 วิ → ใช้ค่า Node1 ที่มาหลังปิด servo)
 - **ตรวจเมื่อ (trigger):** `boot` (5 วิหลังบูต + Wi-Fi ต่อได้ + รู้สถานะฝาจาก Node2 แล้ว — Node2 ไม่มาใน 15 วิ → เก็บเลย, log `[LID] unknown (no Node2)`) · `periodic` (DEMO 2 นาที / จริง 6 ชม.) · `lid_closed` (ปิดฝาหลังเปิด ≥ 2 วิ) — 3 อันนี้**เก็บตัวอย่างก่อน** · `lid_open` (ฝาเปิดค้าง ≥ 60 วิ, ไม่เก็บตัวอย่าง ใช้ค่าตัวอย่างล่าสุด) · `dashboard` (ภายหลัง) · `cup` / `delta` เลิกใช้แล้ว (ดู §13) · ฝาเปิดระหว่างก๊อกปล่อยน้ำตัวอย่าง → ปิดก๊อกทันที ยกเลิกรอบนั้น แล้วเก็บใหม่หลังปิดฝา
 - Gateway เปิดก๊อกเมื่อวางแก้ว (ไม่ถาม cloud ตอนวางแก้ว): ผลตัวอย่างล่าสุดอายุ < 5 นาที **และ** ไม่ใช่ `unsafe` **และ** TDS ของตัวอย่าง ≤ 500 ppm **และ** ฝาไม่ได้เปิดค้าง · cloud ล่มตอนตรวจตัวอย่าง → ใช้กฎในเครื่องกับ TDS ของตัวอย่าง (ไม่มีตัวอย่าง = ไม่เปิด)
@@ -94,8 +94,8 @@ firmware/
 supabase/migrations/            SQL ของตาราง readings, checks (เจ้าของ: Gateway/backend)
 web/                            Next.js: API + dashboard → deploy อัตโนมัติขึ้น Vercel เมื่อ push เข้า main
   app/api/ingest/route.ts         รับข้อมูลจาก Gateway → readings
-  app/api/check/route.ts          กฎ + Gemini → checks
-  lib/                            validate, auth, gemini, supabase client, ฟังก์ชันของ dashboard
+  app/api/check/route.ts          กฎ + AI → checks
+  lib/                            validate, auth, ai (OpenRouter), supabase client, ฟังก์ชันของ dashboard
   hooks/useDashboardData.ts       ดึงข้อมูล + realtime ของ dashboard
   components/dashboard/           การ์ด/กราฟของ dashboard
 docs/design/dashboard-mockup.dc.html   mockup ของ dashboard (อ้างอิงดีไซน์)
@@ -267,14 +267,14 @@ Header เหมือน `/api/ingest` · ทุกค่าตัวเลข�
 { "status": "safe", "reason": "ข้อความภาษาไทยสั้น ๆ", "source": "ai", "check_id": 42 }
 ```
 - `status`: `safe` \| `warning` \| `unsafe` — **Gateway: `unsafe` → ไม่เปิดน้ำ · `safe`/`warning` → เปิดได้** (warning ขึ้นเตือนบน OLED)
-- `source`: `ai` (Gemini ตอบ) \| `rule_only` (AI ล่ม/ช้าเกิน 5 วิ → ใช้กฎอย่างเดียว, `reason` ขึ้นต้น `AI offline:`)
+- `source`: `ai` (AI ตอบ) \| `rule_only` (AI ล่ม/ช้าเกิน 5 วิ → ใช้กฎอย่างเดียว, `reason` ขึ้นต้น `AI offline:`)
 - กฎ: `tds_ppm > 500` → unsafe (ประกาศ สธ. ฉบับที่ 61 + มอก.257-2549) · `tds_ppm` เป็น null → warning · อื่น ๆ → safe · ผลสุดท้าย = แย่กว่าระหว่าง AI กับกฎ
-- **ประวัติ:** ก่อนถาม Gemini, server ดึง `checks` ล่าสุด 5 แถวของ node เดียวกัน (`tds_ppm` ไม่ null, ไม่รวม trigger `lid_open`, timeout 1.5 วิ · error → ประวัติว่าง แล้วตรวจต่อ) → ส่งเป็นตาราง (เก่า→ใหม่) + `baseline_tds` = median
-  - TDS ต่างจาก baseline เกิน 50% **และ** เกิน 100 ppm หรือขึ้นติดกัน ≥ 3 ครั้ง → Gemini ตอบ warning พร้อมตัวเลข — ไม่มีวัน unsafe เพราะแนวโน้ม (prompt เท่านั้น, AI offline = ไม่มีผล) · เกณฑ์เป็นค่าตั้งต้น ปรับตาม noise จริงของ Node1
-- **ค่าจาก Node2 ที่ server หาเอง** (Gateway ไม่ต้องส่ง, ห้ามส่งมาใน body): ก่อนถาม Gemini, server อ่านตาราง `readings` ของ `node_id = 2` (timeout 1.5 วิ · error = null แล้วตรวจต่อ)
-  - `light_lux` = lux ล่าสุดที่ไม่เก่ากว่า 60 วิ · เกิน 1000 → Gemini ตอบ warning (แสงแรง) — ไม่มีวัน unsafe เพราะแสง
-- **ฝา:** Gateway จับเวลาเอง แล้วส่ง trigger `lid_open` + `lid_open_s` · `lid_open_s` เกิน `LID_OPEN_WARN_S` (env, default 60) → Gemini ตอบ warning และ reason บอกว่าฝาเปิดค้างนาน — ไม่มีวัน unsafe เพราะฝา · `lid_closed` ตัดสินจากตัวอย่างหลังปิดฝา ไม่เตือนเพราะฝาอย่างเดียว
-- แสงและฝาใช้แค่ใน prompt ของ Gemini (กฎในโค้ดไม่ได้ใช้) → ถ้า AI offline จะไม่มีผลกับคำตอบ
+- **ประวัติ:** ก่อนถาม AI, server ดึง `checks` ล่าสุด 5 แถวของ node เดียวกัน (`tds_ppm` ไม่ null, ไม่รวม trigger `lid_open`, timeout 1.5 วิ · error → ประวัติว่าง แล้วตรวจต่อ) → ส่งเป็นตาราง (เก่า→ใหม่) + `baseline_tds` = median
+  - TDS ต่างจาก baseline เกิน 50% **และ** เกิน 100 ppm หรือขึ้นติดกัน ≥ 3 ครั้ง → AI ตอบ warning พร้อมตัวเลข — ไม่มีวัน unsafe เพราะแนวโน้ม (prompt เท่านั้น, AI offline = ไม่มีผล) · เกณฑ์เป็นค่าตั้งต้น ปรับตาม noise จริงของ Node1
+- **ค่าจาก Node2 ที่ server หาเอง** (Gateway ไม่ต้องส่ง, ห้ามส่งมาใน body): ก่อนถาม AI, server อ่านตาราง `readings` ของ `node_id = 2` (timeout 1.5 วิ · error = null แล้วตรวจต่อ)
+  - `light_lux` = lux ล่าสุดที่ไม่เก่ากว่า 60 วิ · เกิน 1000 → AI ตอบ warning (แสงแรง) — ไม่มีวัน unsafe เพราะแสง
+- **ฝา:** Gateway จับเวลาเอง แล้วส่ง trigger `lid_open` + `lid_open_s` · `lid_open_s` เกิน `LID_OPEN_WARN_S` (env, default 60) → AI ตอบ warning และ reason บอกว่าฝาเปิดค้างนาน — ไม่มีวัน unsafe เพราะฝา · `lid_closed` ตัดสินจากตัวอย่างหลังปิดฝา ไม่เตือนเพราะฝาอย่างเดียว
+- แสงและฝาใช้แค่ใน prompt ของ AI (กฎในโค้ดไม่ได้ใช้) → ถ้า AI offline จะไม่มีผลกับคำตอบ
 - error: `401` / `400` / `413` / `415` เหมือน ingest · `500` = บันทึกไม่สำเร็จ (Gateway ใช้กฎในเครื่องแทน)
 
 ### 9.4 ตารางใน Supabase (สำหรับ Dashboard)
@@ -315,9 +315,9 @@ Header เหมือน `/api/ingest` · ทุกค่าตัวเลข�
 | `status` | text | ผลสุดท้าย `safe` \| `warning` \| `unsafe` |
 | `reason` | text | เหตุผลภาษาไทย |
 | `source` | text | `ai` \| `rule_only` |
-| `ai_status` | text | ผลของ Gemini (null ถ้า AI ล่ม) |
+| `ai_status` | text | ผลของ AI (null ถ้า AI ล่ม) |
 | `rule_status` | text | ผลของกฎ |
-| `ai_latency_ms` | integer | Gemini ใช้เวลากี่ ms |
+| `ai_latency_ms` | integer | AI ใช้เวลากี่ ms |
 
 RPC: `readings_bucketed(p_node_id, p_from, p_bucket_s)` → ค่าเฉลี่ย TDS ตามช่วงเวลา (ใช้ทำกราฟ, ย้อนหลังได้ ≤ 8 วัน)
 
@@ -486,7 +486,7 @@ WAIT CUP ──(เห็นแก้ว 3 ครั้ง)──► decide() �
 - Board → cloud เป็น **HTTPS เท่านั้น** · Gateway ตรวจ certificate ของ server ด้วย root CA ใน `ca_cert.h` (ไม่ใช้ `setInsecure()`)
 - Gateway ยืนยันตัวด้วย `Authorization: Bearer <DEVICE_TOKEN>` · server เทียบแบบ constant-time และ validate ทุก field ก่อนบันทึก
 - Supabase secret key อยู่ฝั่ง server (Vercel env) เท่านั้น · เบราว์เซอร์ใช้ publishable key ซึ่ง**อ่านได้อย่างเดียว**ผ่าน Row Level Security
-- Gemini API key อยู่ใน Vercel env · ไม่ log key และไม่ส่ง error ของ Gemini กลับไปที่บอร์ด
+- OpenRouter API key (`OPENROUTER_API_KEY`) อยู่ใน Vercel env · ไม่ log key และไม่ส่ง error ของ AI กลับไปที่บอร์ด
 - ไม่ commit secret: `.env*`, `firmware/**/secrets.h` อยู่ใน `.gitignore` — commit ได้แค่ `secrets.example.h` / `.env.example`
 - แผนต่อไป: HMAC + กัน replay บนข้อความ ESP-NOW (ใช้ `boot_id`, `seq`, `hmac[8]` ที่จองไว้)
 
@@ -497,9 +497,9 @@ WAIT CUP ──(เห็นแก้ว 3 ครั้ง)──► decide() �
 - [ESP32Servo](https://github.com/madhephaestus/ESP32Servo) · [OneWire](https://github.com/PaulStoffregen/OneWire) · [DallasTemperature](https://github.com/milesburton/Arduino-Temperature-Control-Library) · [Adafruit SSD1306](https://github.com/adafruit/Adafruit_SSD1306) / [GFX](https://github.com/adafruit/Adafruit-GFX-Library) · [BH1750](https://github.com/claws/BH1750)
 - [DFRobot Gravity TDS (SEN0244) wiki](https://wiki.dfrobot.com/Gravity__Analog_TDS_Sensor___Meter_For_Arduino_SKU__SEN0244) — สูตรแปลง TDS
 - [Next.js](https://nextjs.org) · [Supabase](https://supabase.com) (`@supabase/supabase-js`) · [Vercel](https://vercel.com)
-- [Gemini API](https://ai.google.dev/gemini-api/docs) (REST `generateContent`, structured output)
+- [OpenRouter API](https://openrouter.ai/docs/api-reference/chat-completion) (REST Chat Completions, `response_format: json_object`)
 - [LINE Messaging API](https://developers.line.biz/en/docs/messaging-api/)
 
 **การใช้ AI tool (ประกาศตามข้อกำหนดวิชา)**
 - **Claude / Claude Code (Anthropic)** — ช่วยออกแบบระบบ, เขียนและรีวิวโค้ด (firmware, API, dashboard), เอกสาร · ทุกคนตรวจและทำความเข้าใจโค้ดของตัวเองก่อน commit · รายละเอียดอยู่ในรายงาน
-- **Gemini (Google)** — เป็น**ส่วนหนึ่งของระบบ**: `/api/check` ใช้ Gemini ประเมินคุณภาพน้ำร่วมกับกฎตายตัว
+- **OpenRouter (nvidia/nemotron-3.5-super-vl:free)** — เป็น**ส่วนหนึ่งของระบบ**: `/api/check` ใช้ AI ประเมินคุณภาพน้ำร่วมกับกฎตายตัว

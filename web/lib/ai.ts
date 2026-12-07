@@ -2,12 +2,16 @@ import "server-only";
 import type { CheckInput, Status } from "./checkValidate";
 import { STATUSES, TDS_LIMIT_PPM } from "./checkValidate";
 
-// Gemini via plain REST (no SDK). Docs:
-//   https://aistudio.google.com/api-reference/generate-content
-//   https://aistudio.google.com/docs/pricing  (gemini-3.5-flash-lite has a free tier)
-// Measured 2026-12-06: gemini-3.5-flash-lite ~1.8 s; gemini-3.8-flash did not answer within 30 s.
-const DEFAULT_MODEL = "gemini-3.5-flash-lite";
+// OpenRouter via plain REST (no SDK), OpenAI-compatible Chat Completions. Docs:
+//   https://openrouter.ai/docs/api-reference/chat-completion
+//   https://openrouter.ai/models  (model ids; ":free" = free tier, rate-limited, shared queue)
+// Tested 2026-12-08: nvidia/nemotron-3.5-super-vl:free answered in 0.7–1.1 s, correct + Thai OK;
+// google/gemma-4-31b-it:free and gemma-4-26b-a4b-it:free were all HTTP 429 (rate-limited upstream).
+// json_object (not json_schema) keeps any model working, even one without structured_outputs,
+// so we ask for json_object + describe the shape in the prompt, and validate the answer below.
+const DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl:free";
 const TIMEOUT_MS = 5000;
+const MAX_TOKENS = 300; // answer is a tiny JSON — cap it so a rambling model can't blow the timeout
 export const MAX_REASON = 120;
 
 // Lid still open longer than this (s) on trigger "lid_open" → warning. Env LID_OPEN_WARN_S, default 60.
@@ -48,16 +52,8 @@ const systemPrompt = (lidWarnS: number) => `คุณคือระบบคั
   · แนวโน้มทำให้เป็นได้แค่ warning ห้ามตอบ unsafe เพราะแนวโน้ม (unsafe มาจาก tds_ppm เกิน ${TDS_LIMIT_PPM} เท่านั้น)
   · ประวัติว่าง = ประเมินจากค่าปัจจุบันตามปกติ
   · ถ้าเตือนเพราะแนวโน้ม reason ต้องอ้างตัวเลข ทั้งค่าปัจจุบันและ baseline เช่น "TDS 450 ppm สูงกว่าค่าปกติ (median 125 ppm)"
-ตอบ status เป็น safe, warning หรือ unsafe และ reason เป็นภาษาไทยสั้น ๆ ไม่เกิน ${MAX_REASON} ตัวอักษร`;
-
-const RESPONSE_SCHEMA = {
-  type: "object",
-  properties: {
-    status: { type: "string", enum: STATUSES },
-    reason: { type: "string", description: `ภาษาไทย ไม่เกิน ${MAX_REASON} ตัวอักษร` },
-  },
-  required: ["status", "reason"],
-};
+ตอบ status เป็น safe, warning หรือ unsafe และ reason เป็นภาษาไทยสั้น ๆ ไม่เกิน ${MAX_REASON} ตัวอักษร
+ตอบเป็น JSON object เดียวเท่านั้น ห้ามมีข้อความอื่นหรือ markdown รูปแบบ: {"status":"safe|warning|unsafe","reason":"..."}`;
 
 /** CheckInput + Node2 light the server looked up (not sent by the Gateway). */
 export type AiInput = CheckInput & { light_lux: number | null };
@@ -99,32 +95,41 @@ function userMessage(input: AiInput, history: HistoryRow[]): string {
   return lines.join("\n");
 }
 
+/** json_object mode should return bare JSON, but tolerate a ```json fence or stray text around it. */
+function extractJson(text: string): unknown {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start === -1 || end <= start) throw new SyntaxError("no json object");
+  return JSON.parse(text.slice(start, end + 1));
+}
+
 export type AiResult = { ok: true; status: Status; reason: string } | { ok: false; why: string };
 
 /**
- * Ask Gemini. Never throws. On any failure returns { ok:false, why } where `why` is a short
- * category safe to log (no key, no response body).
+ * Ask the AI (OpenRouter). Never throws. On any failure returns { ok:false, why } where `why` is a
+ * short category safe to log (no key, no response body).
  */
-export async function askGemini(input: AiInput, history: HistoryRow[] = []): Promise<AiResult> {
-  const key = process.env.GEMINI_API_KEY;
+export async function askAI(input: AiInput, history: HistoryRow[] = []): Promise<AiResult> {
+  const key = process.env.OPENROUTER_API_KEY;
   if (!key) return { ok: false, why: "no key" };
-  const model = process.env.GEMINI_MODEL || DEFAULT_MODEL;
-  if (!/^[a-z0-9.\-]+$/i.test(model)) return { ok: false, why: "bad model name" };
+  const model = process.env.OPENROUTER_MODEL || DEFAULT_MODEL;
+  if (!/^[a-z0-9._\-/:]+$/i.test(model)) return { ok: false, why: "bad model name" };
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
   let res: Response;
   try {
-    res = await fetch(url, {
+    res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": key }, // key in header, never in URL
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt(lidOpenWarnS()) }] },
-        contents: [{ role: "user", parts: [{ text: userMessage(input, history) }] }],
-        generationConfig: {
-          responseMimeType: "application/json",
-          responseJsonSchema: RESPONSE_SCHEMA,
-          temperature: 0,
-        },
+        model,
+        messages: [
+          { role: "system", content: systemPrompt(lidOpenWarnS()) },
+          { role: "user", content: userMessage(input, history) },
+        ],
+        response_format: { type: "json_object" },
+        reasoning: { enabled: false }, // thinking would blow the 5 s budget
+        temperature: 0,
+        max_tokens: MAX_TOKENS,
       }),
       signal: AbortSignal.timeout(TIMEOUT_MS),
       cache: "no-store",
@@ -136,12 +141,12 @@ export async function askGemini(input: AiInput, history: HistoryRow[] = []): Pro
 
   try {
     const data = await res.json();
-    const text: unknown = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    const text: unknown = data?.choices?.[0]?.message?.content;
     if (typeof text !== "string") return { ok: false, why: "no text" };
-    const out = JSON.parse(text);
-    if (!STATUSES.includes(out?.status)) return { ok: false, why: "bad status" };
+    const out = extractJson(text) as { status?: unknown; reason?: unknown };
+    if (!STATUSES.includes(out?.status as Status)) return { ok: false, why: "bad status" };
     if (typeof out.reason !== "string" || out.reason.trim() === "") return { ok: false, why: "bad reason" };
-    return { ok: true, status: out.status, reason: [...out.reason.trim()].slice(0, MAX_REASON).join("") };
+    return { ok: true, status: out.status as Status, reason: [...out.reason.trim()].slice(0, MAX_REASON).join("") };
   } catch (e) {
     return { ok: false, why: e instanceof Error && e.name === "TimeoutError" ? "timeout" : "bad json" };
   }
