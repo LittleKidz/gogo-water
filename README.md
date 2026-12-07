@@ -55,8 +55,9 @@ GoGo Water เป็น**ระบบคัดกรองน้ำดื่ม�
 - **ESP-NOW ต้องอยู่ channel เดียวกับ hotspot 2.4 GHz** ที่ Gateway ต่ออยู่ → Node ต้อง scan หา SSID ของ hotspot แล้วใช้ channel นั้น
 - **Gateway → Cloud:** HTTPS (ตรวจ certificate ด้วย root CA) + `Authorization: Bearer <DEVICE_TOKEN>`
 - **`/api/check`** = กฎ (TDS > 1000 ppm → unsafe) + Gemini → ผลสุดท้าย = **อันที่แย่กว่า** (AI เข้มขึ้นได้ แต่ผ่อนกฎไม่ได้)
-- **ตรวจเมื่อ (trigger):** `boot` · `cup` (วางแก้ว) · `delta` (TDS เปลี่ยน > 50 ppm) · `periodic` (DEMO 5 นาที / จริง 6 ชม.) · `lid_closed` (Node2 ปิดฝา · ฝาเปิด ≥ 2 วิ · ห่างครั้งก่อน ≥ 30 วิ) · `dashboard` (ปุ่มบน dashboard — ภายหลัง)
-- Gateway เปิดก๊อกเมื่อ: ผล cloud ไม่ใช่ `unsafe` **และ** มี TDS สดจาก Node1 (≤ 60 วิ) ที่ ≤ 1000 ppm · cloud ล่ม → ใช้กฎในเครื่อง (ไม่มี TDS = ไม่เปิด)
+- **ห้องวัด:** เซนเซอร์ TDS/ความขุ่นอยู่ในห้องวัดใต้ตะแกรงวางแก้ว (มีรูก้น น้ำไหลออกจนแห้ง) → ค่าจาก Node1 มีความหมายเฉพาะช่วงหลังปล่อยน้ำตัวอย่างลงมา → **ทุกการตรวจต้องเก็บตัวอย่างก่อน** (servo เปิด 2 วิ → ปิด → รอ 6 วิ → ใช้ค่า Node1 ที่มาหลังปิด servo)
+- **ตรวจเมื่อ (trigger):** `boot` (5 วิหลังบูต + Wi-Fi ต่อได้) · `periodic` (DEMO 2 นาที / จริง 6 ชม.) · `lid_closed` (ปิดฝาหลังเปิด ≥ 2 วิ) — 3 อันนี้**เก็บตัวอย่างก่อน** · `lid_open` (ฝาเปิดค้าง ≥ 60 วิ, ไม่เก็บตัวอย่าง ใช้ค่าตัวอย่างล่าสุด) · `dashboard` (ภายหลัง) · `cup` / `delta` เลิกใช้แล้ว (ดู §13)
+- Gateway เปิดก๊อกเมื่อวางแก้ว (ไม่ถาม cloud ตอนวางแก้ว): ผลตัวอย่างล่าสุดอายุ < 5 นาที **และ** ไม่ใช่ `unsafe` **และ** TDS ของตัวอย่าง ≤ 1000 ppm **และ** ฝาไม่ได้เปิดค้าง · cloud ล่มตอนตรวจตัวอย่าง → ใช้กฎในเครื่องกับ TDS ของตัวอย่าง (ไม่มีตัวอย่าง = ไม่เปิด)
 
 ## 3. บอร์ด / เซนเซอร์ / ขา
 
@@ -252,14 +253,14 @@ Header เหมือน `/api/ingest` · ทุกค่าตัวเลข�
 | field | ช่วง | ความหมาย |
 |---|---|---|
 | `node_id` | 1–32 (ต้องมี) | node ของน้ำ (1) |
-| `tds_ppm` | 0–5000 | TDS ล่าสุด (null ถ้าเก่ากว่า 60 วิ) |
+| `tds_ppm` | 0–5000 | TDS ของน้ำตัวอย่าง (`lid_open` = ของตัวอย่างล่าสุด) |
 | `turbidity` | 0–5000 | ความขุ่นสัมพัทธ์ = `turb_mv` |
 | `temp_c` | −10–100 | อุณหภูมิน้ำ |
 | `d_tds`, `d_turb` | ±5000 | เปลี่ยนไปเท่าไรจากการตรวจครั้งก่อน |
 | `water_age_h` | 0–8760 | ชั่วโมงตั้งแต่เติมน้ำ (ยังไม่ใช้) |
-| `lid_open_s` | 0–604800 | ฝาเปิดไปกี่วินาที (trigger `lid_closed`) |
+| `lid_open_s` | 0–604800 | `lid_closed`: ฝาเปิดไปกี่วินาทีก่อนปิด · `lid_open`: ฝายังเปิดค้างมากี่วินาที · อื่น ๆ null |
 | `light_lux_h` | 0–10⁷ | แสงสะสม lux·ชม. (ยังไม่ใช้) |
-| `trigger` | ต้องมี | `boot` \| `cup` \| `delta` \| `periodic` \| `lid_closed` \| `dashboard` |
+| `trigger` | ต้องมี | `boot` \| `periodic` \| `lid_closed` \| `lid_open` \| `dashboard` (`cup` \| `delta` ยังรับได้ แต่ Gateway ไม่ส่งแล้ว) |
 
 ตอบ `200`:
 ```json
@@ -270,8 +271,8 @@ Header เหมือน `/api/ingest` · ทุกค่าตัวเลข�
 - กฎ: `tds_ppm > 1000` → unsafe · `tds_ppm` เป็น null → warning · อื่น ๆ → safe · ผลสุดท้าย = แย่กว่าระหว่าง AI กับกฎ
 - **ค่าจาก Node2 ที่ server หาเอง** (Gateway ไม่ต้องส่ง, ห้ามส่งมาใน body): ก่อนถาม Gemini, server อ่านตาราง `readings` ของ `node_id = 2` (timeout 1.5 วิ · error = null แล้วตรวจต่อ)
   - `light_lux` = lux ล่าสุดที่ไม่เก่ากว่า 60 วิ · เกิน 1000 → Gemini ตอบ warning (แสงแรง) — ไม่มีวัน unsafe เพราะแสง
-  - `lid_open_now_s` = ฝาเปิดค้างอยู่ตอนนี้มากี่วินาที (นับจาก `lid_event` เปิดล่าสุด · ฝาปิด/ไม่มีข้อมูล = null) · เกิน `LID_OPEN_WARN_S` (env, default 60) → warning — ไม่มีวัน unsafe เพราะฝา
-  - ทั้งสองค่าใช้แค่ใน prompt ของ Gemini (กฎในโค้ดไม่ได้ใช้) → ถ้า AI offline จะไม่มีผลกับคำตอบ
+- **ฝา:** Gateway จับเวลาเอง แล้วส่ง trigger `lid_open` + `lid_open_s` · `lid_open_s` เกิน `LID_OPEN_WARN_S` (env, default 60) → Gemini ตอบ warning และ reason บอกว่าฝาเปิดค้างนาน — ไม่มีวัน unsafe เพราะฝา · `lid_closed` ตัดสินจากตัวอย่างหลังปิดฝา ไม่เตือนเพราะฝาอย่างเดียว
+- แสงและฝาใช้แค่ใน prompt ของ Gemini (กฎในโค้ดไม่ได้ใช้) → ถ้า AI offline จะไม่มีผลกับคำตอบ
 - error: `401` / `400` / `413` / `415` เหมือน ingest · `500` = บันทึกไม่สำเร็จ (Gateway ใช้กฎในเครื่องแทน)
 
 ### 9.4 ตารางใน Supabase (สำหรับ Dashboard)
@@ -307,7 +308,7 @@ Header เหมือน `/api/ingest` · ทุกค่าตัวเลข�
 | `node_id` | smallint | node ของน้ำ |
 | `tds_ppm`, `turbidity`, `temp_c`, `d_tds`, `d_turb`, `water_age_h`, `lid_open_s`, `light_lux_h` | real | ค่าที่ส่งมาตรวจ (null = ไม่มี) |
 | `light_lux` | real | lux ของ Node2 ตอนตรวจ (≤ 60 วิ, server หาเอง · null = ไม่มี) |
-| `lid_open_now_s` | integer | ฝาเปิดค้างอยู่กี่วินาทีตอนตรวจ (null = ฝาปิด/ไม่มีข้อมูล) |
+| `lid_open_now_s` | integer | ฝายังเปิดค้างกี่วินาที = `lid_open_s` เมื่อ trigger = `lid_open` · trigger อื่น = null |
 | `trigger` | text | เหตุที่ตรวจ (ดู §9.3) |
 | `status` | text | ผลสุดท้าย `safe` \| `warning` \| `unsafe` |
 | `reason` | text | เหตุผลภาษาไทย |
@@ -347,14 +348,14 @@ RPC: `readings_bucketed(p_node_id, p_from, p_bucket_s)` → ค่าเฉล�
 - **ต้องส่ง:**
   - `MSG_LID_EVENT` **ทันที**ที่ฝาเปลี่ยนสถานะ (debounce ~300 ms กันมือสั่น)
     - เปิด: `flags |= FLAG_LID_OPEN`
-    - ปิด: `flags` ไม่มี bit นี้ + `lid_open_s` = เปิดไปกี่วินาที → Gateway จะสั่งตรวจน้ำ (trigger `lid_closed`) ถ้า `lid_open_s` ≥ 2 และห่างจาก `lid_closed` ครั้งก่อน ≥ 30 วิ · ไม่งั้น Gateway พิมพ์ `[LID] skip lid_closed: …` (ปรับได้ที่ `LID_MIN_OPEN_S` / `LID_CHECK_GAP_MS`)
+    - ปิด: `flags` ไม่มี bit นี้ + `lid_open_s` = เปิดไปกี่วินาที → ถ้า `lid_open_s` ≥ 2 Gateway จะเก็บตัวอย่าง + ตรวจน้ำ (trigger `lid_closed`) **ทุกครั้ง** · ถ้ากำลังมีรอบตรวจอยู่ จะรวมเป็นอีก 1 รอบหลังรอบนั้นจบ (ไม่ยิงรัว) · เปิด < 2 วิ = ฝาเด้ง → Gateway พิมพ์ `[LID] closed after …s < 2s (bounce) -> ignored` (ปรับได้ที่ `LID_MIN_OPEN_S`)
   - `MSG_READING` ทุก **5 วินาที**: `lux` + สถานะฝาใน `flags`
   - `node_id = 2` · TDS/ความขุ่นปล่อยเป็นค่า "ไม่มีข้อมูล" (`nodeMsgInit` ทำให้แล้ว)
 - **Hall:** ใน ISR แค่ตั้ง flag (`volatile bool`) แล้วไปอ่าน/ส่งใน `loop()` — **ห้าม** `Serial.print` หรือ `esp_now_send` ใน ISR
   - ต้องเช็คกับของจริงว่า "เจอแม่เหล็ก (LOW)" = ฝาปิดหรือฝาเปิด ตามตำแหน่งที่ติดแม่เหล็ก
 - **channel / MAC:** เหมือน Node1 (scan `WIFI_SSID`, `GATEWAY_MAC`)
 - **ทดสอบเอง:** Serial ขึ้น `lux=…` ทุก 5 วิ (เอามือบัง → ค่าลด) · เอาแม่เหล็กเข้า-ออก → ขึ้น `LID OPEN` / `LID CLOSED open_s=…` ครั้งเดียวต่อการเปลี่ยน (ไม่เด้งหลายครั้ง)
-- **เสร็จเมื่อ:** Gateway ขึ้น `[RX] node=2 type=2 … lid=0/…s` แล้วตามด้วย `[CHECK] trigger=lid_closed … HTTP 200` (เปิดฝาค้าง ≥ 2 วิ ก่อนปิด) · ในตาราง `readings` มีแถว `node_id=2` ที่มี `lux` / `lid_open`
+- **เสร็จเมื่อ:** Gateway ขึ้น `[RX] node=2 type=2 … lid=0/…s` แล้วตามด้วย `[SAMPLE] requested trigger=lid_closed` → `SAMPLING` → `[CHECK] trigger=lid_closed … HTTP 200` (เปิดฝาค้าง ≥ 2 วิ ก่อนปิด) · ในตาราง `readings` มีแถว `node_id=2` ที่มี `lux` / `lid_open`
 
 ## 12. เริ่มทำงาน: Dashboard + LINE
 
@@ -407,8 +408,28 @@ npm run dev          # http://localhost:3000
   - ใส่ใน `GATEWAY_MAC` ของ Node1/Node2 เป็น `{0x.., 0x.., …}`
 - Serial ตอนบูต: `Gateway MAC = …` → `WiFi connected … channel=N` → `Gateway ready — ESP-NOW on channel N …`
 - บรรทัดที่ควรเห็นระหว่างทำงาน: `[RX] node=… via=uart|espnow` · `[POST] n message(s) -> HTTP 200` · `[CHECK] trigger=… -> HTTP 200 safe ai` · `[STATS] … uart_bad=…` ทุก 30 วิ
-- ค่าปรับได้ในหัวไฟล์: `DEMO_MODE` (ตรวจทุก 5 นาที / 6 ชม.), `TEST_MODE` (คำสั่ง Serial: `tds <ppm>`, `check`, `cup`), `TDS_DELTA` 50, `CHECK_WAIT_MS` 6000
-- State ของก๊อก: `WAIT CUP` → เห็นแก้ว 3 ครั้ง → `CHECKING` (ถาม cloud ≤ 6 วิ) → `OPEN` (≤ 8 วิ) หรือ ไม่ปลอดภัย → `REMOVE CUP`
+- ค่าปรับได้ในหัวไฟล์: `DEMO_MODE` (เก็บตัวอย่าง+ตรวจทุก 2 นาที / 6 ชม.) · `RESULT_MAX_AGE_MS` (ผลใช้ได้ 5 นาที / โหมดจริง 6 ชม. 15 นาที) · `SAMPLE_OPEN_MS` 2000 · `SAMPLE_SETTLE_MS` 6000 · `BOOT_DELAY_MS` 5000 · `CHECK_RETRY_MS` 60000 · `LID_MIN_OPEN_S` 2 · `LID_LONG_OPEN_S` 60
+- `TEST_MODE` (คำสั่ง Serial): `tds <ppm>` = ตัวอย่างถัดไปใช้ TDS ปลอมค่านี้ (ครั้งเดียว) แล้วเก็บตัวอย่าง+ตรวจทันที · `check` = บังคับเก็บตัวอย่าง+ตรวจ · `cup` = แกล้งว่ามีแก้ว 15 วิ
+
+**State machine ของก๊อก (loop, core 1 — เป็นตัวเดียวที่ขยับ servo):**
+
+```
+WAIT CUP ──(มีคำขอตัวอย่าง + ไม่มีแก้ว + ฝาปิด)──► SAMPLING: servo เปิด 2 วิ → ปิด → รอ 6 วิ
+   ▲                                                  ├─ เห็นแก้วตอน servo เปิด → ปิดทันที → REMOVE CUP (ยกแก้วออกแล้วเริ่มใหม่)
+   │                                                  └─ ครบ 6 วิ → CHECKING (cloudTask ยิง /api/check ด้วยค่าตัวอย่าง)
+   │◄────────────── ได้ผล (หรือรอเกิน 30 วิ) ──────────┘
+WAIT CUP ──(เห็นแก้ว 3 ครั้ง)──► decide() จากผลตัวอย่างล่าสุด
+   ├─ ผ่าน → OPEN (≤ 8 วิ) → ยกแก้ว / หมดเวลา → ปิด
+   └─ ไม่ผ่าน → REMOVE CUP + OLED "No water: not safe | checking | lid open"
+```
+
+- ใครสั่งเก็บตัวอย่าง: cloudTask (core 0) ตัดสินว่า "ถึงเวลา" (boot / periodic / lid_closed / retry) แล้วตั้งคำขอใน `sh` → loop เก็บตัวอย่างเมื่อพร้อม → ส่งค่ากลับทาง `checkQueue` → cloudTask ยิง HTTPS → เก็บผลใน `sh` · ทีละ 1 รอบเท่านั้น
+- ตัวอย่างล้มเหลว (ไม่มีค่า Node1 ใหม่หลังปิด servo) → ไม่ยิง cloud · retry ใน 60 วิ · cloud ล่ม → เก็บผลเป็น "กฎในเครื่อง" (OLED `AI OFF`) แล้ว retry ใน 60 วิ
+- **ฝา:** เปิด < 2 วิ = ฝาเด้ง ไม่ทำอะไร · เปิดครบ 2 วิ → **ล้างผลตัวอย่างล่าสุดทันที** (วางแก้วไม่ได้น้ำ "lid open") · ถ้ากำลัง SAMPLING/CHECKING ผลรอบนั้นถูกทิ้ง · เปิดค้างครบ 60 วิ → ตรวจ trigger `lid_open` 1 ครั้ง (บันทึก/แจ้งเตือนเท่านั้น ไม่ทำให้จ่ายน้ำได้) · ปิดฝา → เก็บตัวอย่าง+ตรวจใหม่ (`lid_closed`) ทุกครั้ง ไม่มี cooldown — ถ้ามีรอบค้างอยู่ จะตั้ง `lidDirty` แล้วทำอีก 1 รอบหลังรอบนั้นจบ
+- **`delta` ปิดแล้ว** (`#if 0`): ห้องวัดแห้งระหว่างตัวอย่าง ค่า TDS สดตอนนั้นคืออากาศ/น้ำค้าง การเปลี่ยนแปลงไม่มีความหมาย · `d_tds`/`d_turb` ยังส่ง = ตัวอย่างนี้เทียบกับตัวอย่างก่อน
+- **`cup` ไม่ยิง /api/check แล้ว**: วางแก้วตัดสินจากผลตัวอย่างล่าสุดทันที (ไม่ต้องรอ network)
+- Serial ที่ควรเห็น: `[SAMPLE] requested trigger=…` → `SAMPLING (…)` → `SAMPLE tds=… -> CHECKING` → `[CHECK] trigger=… -> HTTP 200 safe ai` → `CHECK done -> water OK (SAFE)` · ฝา: `[LID] open` → `[LID] open >= 2 s -> last result cleared` → `[LID] open too long: 60s` → `[LID] closed after …s -> sample + check`
+- ⚠️ Node1 ต้องส่งค่าอย่างน้อย 1 ครั้งภายใน 6 วิหลังปิด servo ไม่งั้นตัวอย่างล้มเหลวทุกครั้ง
 
 ## 14. Troubleshooting
 
